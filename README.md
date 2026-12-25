@@ -86,7 +86,7 @@ Design-first, with the skeleton landed and exercised: privacy gateway,
 recipient registry (YAML), standing approvals, eCash allowance, timing
 layer (test mode), and the write executor are wired; the exit loop and
 the fault loop are green, and a live eCash fund/defund round-trip ran
-against `cashu.mutinynet.com`. Next: a Raspberry Pi.
+against `cashu.mutinynet.com`. Next: a Raspberry Pi (doc 16).
 
 Production timing windows and scale-cloak production mode are
 deliberately `NotImplementedError`-gated until the dynamic-window design

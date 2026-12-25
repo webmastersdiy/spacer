@@ -59,6 +59,38 @@ launchctl load ~/Library/LaunchAgents/spacer.arbiter.snapshot.plist
 
 `audit/arb-status` says after a minute whether the snapshots run.
 
+## The petitioner's way in
+
+The arbiter listens on 127.0.0.1 only. A petitioner on another machine
+comes through ssh, with an account that reaches this one port and nothing
+else:
+
+```sh
+sudo useradd --create-home --shell /usr/sbin/nologin petitioner
+# then its public key in ~petitioner/.ssh/authorized_keys
+```
+
+`/etc/ssh/sshd_config.d/petitioner.conf`, and `sudo systemctl reload ssh`:
+
+```
+Match User petitioner
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:8420
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTTY no
+    ForceCommand /usr/bin/false
+```
+
+On the petitioner's machine, and best in an account that is not the AI's,
+because whoever runs this knows where the arbiter is:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+    -L 8420:127.0.0.1:8420 petitioner@<arbiter>
+```
+
 ## The eCash wallet
 
 Mode `ecash` needs the `cashu` program, in the one version that is tested:
