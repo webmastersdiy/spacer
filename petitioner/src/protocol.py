@@ -21,10 +21,9 @@ The petitioner holds no secrets. Connection settings are not secret -
 the AI may already know them - so they are exposed via env vars
 (PETCLI_HOST, PETCLI_PORT, PETCLI_TIMEOUT_S) and per-call kwargs.
 """
+import http.client
 import json
 import os
-import urllib.error
-import urllib.request
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8420
@@ -41,7 +40,11 @@ def submit(op, params=None, host=None, port=None, timeout_s=None):
     even when the arbiter is unreachable. Surfacing rather than
     masking these keeps the AI-visible distinction between arbiter
     refusals (which carry meaning under the privacy model) and
-    petitioner-side transport errors (which do not).
+    petitioner-side transport errors (which do not). The arbiter may
+    have received the request all the same.
+
+    http.client and not urllib: urllib obeys http_proxy, and a proxy set
+    in the AI's environment would then see every token and amount.
     """
     bind_host = host or os.environ.get("PETCLI_HOST", DEFAULT_HOST)
     bind_port = int(
@@ -57,26 +60,23 @@ def submit(op, params=None, host=None, port=None, timeout_s=None):
     if params:
         body.update(params)
     encoded = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    req = urllib.request.Request(
-        f"http://{bind_host}:{bind_port}/",
-        data=encoded,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    conn = http.client.HTTPConnection(bind_host, bind_port, timeout=timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-    except urllib.error.URLError as e:
-        return {"_petcli_transport_error": str(e.reason)}
-    if not raw:
-        return {}
+        conn.request("POST", "/", encoded, {"Content-Type": "application/json"})
+        raw = conn.getresponse().read()
+    except (OSError, http.client.HTTPException) as e:
+        return {"_petcli_transport_error": str(e) or type(e).__name__}
+    finally:
+        conn.close()
+    # The arbiter answers with a JSON object. Anything else is itself a
+    # transport-level anomaly, not an arbiter decision.
     try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as e:
-        # The arbiter contract is JSON; a non-JSON body is itself a
-        # transport-level anomaly, not an arbiter decision. Surface it
-        # the same way as a connection error.
+        response = json.loads(raw)
+    except ValueError as e:
         return {"_petcli_transport_error": f"non-json response: {e}"}
+    if not isinstance(response, dict):
+        return {"_petcli_transport_error": "the response is not a json object"}
+    return response
 
 
 if __name__ == "__main__":
@@ -84,6 +84,7 @@ if __name__ == "__main__":
     # request shape (POST, JSON Content-Type, op-bearing body) and the
     # parsed-response round-trip. Also covers the transport-error path
     # by aiming submit() at a guaranteed-closed port.
+    import socket
     import sys
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -112,6 +113,8 @@ if __name__ == "__main__":
     bind_port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
+    # A proxy in the environment is not used: nothing listens there.
+    os.environ["http_proxy"] = "http://127.0.0.1:9"
     try:
         # Empty params -> body is just {"op": "ping"}.
         r = submit("ping", host="127.0.0.1", port=bind_port, timeout_s=5)
@@ -139,8 +142,8 @@ if __name__ == "__main__":
         t.join(timeout=2)
 
     # Transport-error path: send to a port that nothing is listening
-    # on. urllib raises URLError; submit() must turn it into a
-    # structured petitioner-side response, not propagate.
+    # on. submit() must turn that into a structured petitioner-side
+    # response, not propagate.
     # Bind an ephemeral port, capture it, then close so the port is
     # known-free for the duration of the next call. Race with the OS
     # is acceptable in a smoke test.
@@ -149,6 +152,25 @@ if __name__ == "__main__":
     probe.server_close()
     r = submit("ping", host="127.0.0.1", port=closed_port, timeout_s=2)
     assert "_petcli_transport_error" in r, r
+
+    # The same for everything that is not an answer of an arbiter: a
+    # connection that ends early, other protocols, other json.
+    listener = socket.create_server(("127.0.0.1", 0))
+    for answer in (
+        b"", b"SSH-2.0-OpenSSH_10.0\r\n", b"HTTP/1.0 200 OK\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\n\r\n[1]", b"HTTP/1.0 200 OK\r\nContent-Length: 9\r\n\r\n{}",
+        b"HTTP/1.0 200 OK\r\n\r\n\xff",
+    ):
+        def serve_once():
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(65536)
+                conn.sendall(answer)
+        t = threading.Thread(target=serve_once, daemon=True)
+        t.start()
+        r = submit("ping", host="127.0.0.1", port=listener.getsockname()[1], timeout_s=5)
+        assert list(r) == ["_petcli_transport_error"] and r["_petcli_transport_error"], (answer, r)
+        t.join(timeout=5)
 
     print(f"OK: protocol shim round-trips at port={bind_port}")
     sys.exit(0)

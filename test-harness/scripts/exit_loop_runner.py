@@ -138,7 +138,7 @@ os.environ["SPACER_SCALE_MODE"] = "test"
 
 # Test-deployment estimate regime on the petitioner side (§10): the
 # petcli's estimate.py honors this when stamping the local upper-bound
-# estimate on submit responses, so submit-* variants see the 30s bound
+# estimate on submit responses, so submit-* variants see the 120s bound
 # rather than the 24h production-placeholder default.
 os.environ["PETCLI_TEST_TIMING"] = "1"
 
@@ -682,7 +682,7 @@ def _is_received_ack(r):
         and r.get("status") == "received"
         and isinstance(r.get("handle"), str)
         and bool(r.get("handle"))
-        and r.get("_petcli_estimate_window_s") == 30.0
+        and r.get("_petcli_estimate_window_s") == 120.0
     )
 
 
@@ -695,12 +695,12 @@ VARIANTS = [
         "preconditions": [],
         "expected": lambda r: (
             r.get("method") == "placeholder_upper_bound"
-            and r.get("estimate_window_seconds") == 30.0
+            and r.get("estimate_window_seconds") == 120.0
             and "note" in r
         ),
         "description": (
             "petcli estimate window in test-deployment regime "
-            "(PETCLI_TEST_TIMING=1). Returns the 30s upper bound for "
+            "(PETCLI_TEST_TIMING=1). Returns the 120s upper bound for "
             "action+result delay. Local-only per §5.2 - never touches "
             "the arbiter."
         ),
@@ -886,7 +886,7 @@ VARIANTS = [
             "fails (bad checksum or unknown - either way non-`ok`). "
             "The refusal is DEFERRED: the gateway returns the same "
             "received-ack a gate-passed write returns (petcli stamps "
-            "the §5.2 local 30s estimate on it), so submit is "
+            "the §5.2 local 120s estimate on it), so submit is "
             "indistinguishable from a pass and the refusal surfaces "
             "only on a later poll. Audit logs decision_refuse_registry."
         ),

@@ -159,7 +159,8 @@ def main():
     assert "Local-only" in out, out
 
     out = _capture_help(parser, ["result", "poll", "--help"])
-    assert "handle" in out, out
+    for outcome in ("handle", "sent", "funded", "defunded", "failed", "unknown", "not_yet"):
+        assert outcome in out, (outcome, out)
 
     out = _capture_help(parser, ["estimate", "window", "--help"])
     assert "upper-bound" in out, out
@@ -175,11 +176,11 @@ def main():
     # Default regime is the production-placeholder 24h.
     assert decoded["estimate_window_seconds"] == 86400.0, decoded
 
-    # Test-deployment regime gives the 30s upper bound (§10).
+    # Test-deployment regime gives a shorter upper bound (§10).
     os.environ["PETCLI_TEST_TIMING"] = "1"
     out = _capture_main(["estimate", "window"]).strip()
     decoded = json.loads(out)
-    assert decoded["estimate_window_seconds"] == 30.0, decoded
+    assert decoded["estimate_window_seconds"] == 120.0, decoded
     del os.environ["PETCLI_TEST_TIMING"]
 
     # Wire up an in-process echo HTTP server and exercise each

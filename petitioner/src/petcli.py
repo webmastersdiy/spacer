@@ -249,6 +249,9 @@ def _run_local_cashu(cashu_args):
             "error": f"cashu binary not found: {bin_path}",
         })
         return
+    except OSError as e:
+        _emit({"_petcli_local": True, "error": f"cannot run cashu: {e}"})
+        return
     except subprocess.TimeoutExpired:
         _emit({
             "_petcli_local": True,
@@ -366,8 +369,15 @@ def _build_parser():
             "submission returns an opaque handle synchronously. Every "
             "AI-observable consequence (on-chain visibility, result "
             "knowledge) is deferred by the timing layer (§3, §4.6); "
-            "use `petcli result poll <handle>` to check for the "
-            "eventual outcome."
+            "use `petcli result poll --handle <handle>` to check for the "
+            "eventual outcome. "
+            "Only amounts from a short ladder of round numbers are "
+            "accepted, by default 1000, 2000, 5000, 10000 and so on up to "
+            "1000000 sats. "
+            "After a _petcli_transport_error the arbiter may have received "
+            "the request all the same. Submitting the same token again is "
+            "safe, because a token pays once. If the second one fails, the "
+            "first may have paid: ask the operator."
         ),
     )
     submit_sub = submit_p.add_subparsers(dest="submit_op", metavar="<op>")
@@ -413,7 +423,9 @@ def _build_parser():
         description=(
             "Return the node's balance summary. Numeric values are "
             "banded by the privacy gateway before they leave the "
-            "arbiter (§6, banding)."
+            "arbiter (§6, banding), and refreshed on a schedule of "
+            "their own. A balance does not show whether a payment went "
+            "through: `petcli result poll` does."
         ),
     )
     _add_endpoint_flags(qb)
@@ -427,9 +439,9 @@ def _build_parser():
             "Pull-only access to the result registry (§4.8). A poll "
             "returns either the result for the given handle or "
             "'not yet'. There is no in-progress state. The privacy "
-            "gateway throttles polls for the same handle to a "
-            "10-minute floor; faster cadences reveal nothing the "
-            "10-minute cadence would not."
+            "gateway answers at most one poll for the same handle every "
+            "10 minutes (every 10 seconds when the arbiter is in test "
+            "mode); in between, every poll gets 'not yet'."
         ),
     )
     result_sub = result_p.add_subparsers(dest="result_op", metavar="<op>")
@@ -440,8 +452,15 @@ def _build_parser():
         help="check for a result against a handle",
         description=(
             "Poll the result registry for a given handle. Returns "
-            "the final filtered result (success or rejection) or "
-            "'not yet'. Subject to the 10-minute poll floor (§4.8)."
+            "not_yet, or the final result with one of these outcomes. "
+            "sent, funded, defunded: done. "
+            "failed: nothing was paid. The arbiter never says why (§4.7). "
+            "unknown: the arbiter was interrupted and cannot tell "
+            "whether the money moved; ask the operator, do not try again. "
+            "An outcome can be fetched again for a day. "
+            "Every handle gets an outcome, but when the arbiter's node is "
+            "down that can take an hour longer than the estimated window: "
+            "keep polling, and do not take not_yet for a failure."
         ),
     )
     rp.add_argument(
@@ -586,8 +605,10 @@ def _build_parser():
             "float, via the arbiter's full write pipeline (allowance "
             "cap, standing approvals / HITL, action+result delays). "
             "The serialized token arrives later via `petcli result "
-            "poll`. eCash extension: refused uniformly unless the "
-            "arbiter runs SPACER_MODE=ecash."
+            "poll`. No recipient token protects this from happening "
+            "twice: after a _petcli_transport_error, ask the operator "
+            "before funding again. eCash extension: refused uniformly "
+            "unless the arbiter runs SPACER_MODE=ecash."
         ),
     )
     ef.add_argument(
