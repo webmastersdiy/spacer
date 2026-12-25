@@ -212,9 +212,9 @@ esplora indexed on top of our pruned bitcoind, point all polling at
 
 ### Node A
 
-The single Voltage-hosted LND node (`first-test.u.voltageapp.io`)
-that drives the LND test flow. Its pubkey is
-`029ec3af8da98bb3f5825b74bf0e5b0c4cb401a602cca7afd25fc84a4279f62617`.
+The single Voltage-hosted LND node that drives the LND test flow. Its
+host name and pubkey are the operator's private details, so they are not
+in this repository.
 Identified by name in design docs to disambiguate from the faucet's
 LN node ("counterparty") and from any future second node.
 

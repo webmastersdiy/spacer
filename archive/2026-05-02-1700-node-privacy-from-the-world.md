@@ -41,7 +41,7 @@ Our bitcoind runs with `dnsseed=0` and a single `addnode` peer at
   With a one-peer setup, there is no ambiguity: if a tx first appears from our TCP
   connection, that operator knows we originated it with 100% certainty.
 - Learns our public IP from the TCP handshake and from the `addrlocal` field our node
-  broadcasts (`73.93.99.82` confirmed in every `getpeerinfo` row).
+  broadcasts (confirmed in every `getpeerinfo` row).
 - Knows our protocol version string (`/Satoshi:25.99.0/`), local services bitmap,
   and connection uptime.
 - Sees every block header request and inventory message, which reveals the
@@ -98,8 +98,7 @@ as the funding source, and anyone with access to the faucet's records can resolv
 
 ### 2.5 Hosting provider (Voltage)
 
-Our LND node runs on Voltage's infrastructure (`first-test.u.voltageapp.io`,
-LND v0.20.0-beta, Mutinynet). Voltage has full visibility into:
+Our LND node runs on Voltage's infrastructure (LND v0.20.0-beta, Mutinynet). Voltage has full visibility into:
 
 - All LND RPC calls and their responses (they control the host OS and disk)
 - The LND datadir, wallet file, macaroons, and TLS certificates
@@ -139,9 +138,9 @@ document.
 
 ### 3.1 Public IP (bitcoind)
 
-Every row of `getpeerinfo` output contained `addrlocal: "73.93.99.82:<port>"`.
+Every row of `getpeerinfo` output contained `addrlocal: "<our public IP>:<port>"`.
 The public IP was not in a single field - it appeared in every peer entry,
-once per peer connection. The LAN address `192.168.50.12` appeared in every
+once per peer connection. The LAN address appeared in every
 `addrbind` field.
 
 Source: the bitcoind AI-facing doc §2 threat model.
@@ -149,7 +148,7 @@ Source: the bitcoind AI-facing doc §2 threat model.
 ### 3.2 LND node identity (clearnet URI and Tor URI)
 
 LND `getinfo` returned a `uris` array containing:
-- Clearnet URI: `<pubkey>@54.244.234.100:19898` (Voltage's public IP)
+- Clearnet URI: `<pubkey>@<Voltage's public IP>:<port>`
 - A `.onion` URI for the same node
 
 Both were gossiped to the LN network when our public channel was announced.
@@ -159,15 +158,16 @@ Source: `privacy_notes.md` (setup snapshot) and LND AI-facing doc §2.
 
 ### 3.3 On-chain transaction permanent record
 
-The following txids are permanently on the Mutinynet signet chain and visible
+The following transactions (txids taken out on 2026-12-25: this repository is
+public) are permanently on the Mutinynet signet chain and visible
 to any block explorer operator, chain observer, or anyone with a copy of the
 block data:
 
-- On-chain send: `35023eb9521d859ef2a9d5e7a9a8e86d7d6f639e4da01dd710fa060c4760775b`
+- On-chain send
   (our UTXOs as inputs, recipient address as output, change address as output)
-- Channel funding: `9dd27afbd7df9a65e9341ad74f411e69bd10c9ba39f534fd4cde9586f367493d`
+- Channel funding
   (2-of-2 multisig output funding the channel, permanently on-chain)
-- Channel close: `ec936e9d32ee38c0004641bb974639ae8c86b8d440c87e7ccb496d5c52ef6b7a`
+- Channel close
   (publishes final balance split: our amount and the faucet's amount)
 
 Source: `privacy_notes.md` session ledger.

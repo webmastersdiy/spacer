@@ -67,7 +67,7 @@ For the day a **second** Mutinynet node + channel exists (doc 08 §1 explains wh
 
 ```
 MINT_BACKEND_BOLT11_SAT=LndRestWallet
-MINT_LND_REST_ENDPOINT=https://first-test.u.voltageapp.io:8080   # Voltage REST port, open
+MINT_LND_REST_ENDPOINT=https://<node host>:8080   # Voltage REST port
 MINT_LND_REST_MACAROON=<admin macaroon>     # from the Voltage dashboard (doc 00 §2)
 MINT_LND_REST_CERT=<TLS leaf cert>          # Let's Encrypt; or skip with:
 MINT_LND_REST_CERT_VERIFY=FALSE

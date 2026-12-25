@@ -24,7 +24,7 @@ The adversary is the AI client itself; see [AI-facing privacy](../../GLOSSARY.md
 **What makes bitcoind distinct from LND (the non-obvious bits):**
 
 - **Wallet metadata is uniquely toxic.** One leaked [xpub](../../GLOSSARY.md#xpub--descriptor) deanonymizes an account's entire receive + change chain, past and future, in one call. `listdescriptors` on a fresh wallet returned 8 of them. Highest-severity single-call leak in the surface.
-- **`getpeerinfo` leaks our public IP to the AI** - `addrlocal: "73.93.99.82"` in every peer row (LAN `addrbind: 192.168.50.12`). Deny or redact.
+- **`getpeerinfo` leaks our public IP to the AI** - `addrlocal` in every peer row (and the LAN address in `addrbind`). Deny or redact.
 - **`getnetworkinfo` leaks Tor state** - `onion: reachable=false, proxy=""` tells the AI we are on clearnet, so it can reason about which P2P-layer mitigations we lack.
 
 Out of scope: the bitcoind host OS / disk operator; Bitcoin P2P peers (world-facing); the LND operator (doc 01); OS or hypervisor compromise; physical access.
@@ -41,7 +41,7 @@ Severity: **HIGH** = full identifier, key material, or balance reveal; **MED** =
 |---|---|---|---|
 | `getblockchaininfo` | chain, height, headers, `verificationprogress`, `initialblockdownload`, pruneheight, `size_on_disk`, best hash | MED | surface height + confirmations; strip `size_on_disk` / `pruneheight` (prune window); redact `warnings` (may carry paths) |
 | `getnetworkinfo` | `subversion`, services bitmap, reachability, proxy settings, relay fee, `localaddresses` | MED | surface only `relayfee` + connected-network booleans; strip `subversion`, proxy settings (Tor state), `localaddresses` |
-| `getpeerinfo` | remote IP, `addrlocal` (our public IP), `addrbind` (LAN IP), `subver`, byte counts, permissions, conn time | **HIGH** | never surface raw; count only. Confirmed `addrlocal=73.93.99.82`, `addrbind=192.168.50.12` |
+| `getpeerinfo` | remote IP, `addrlocal` (our public IP), `addrbind` (LAN IP), `subver`, byte counts, permissions, conn time | **HIGH** | never surface raw; count only. Both confirmed in the 2026-05-02 run |
 | `getconnectioncount` | peer count | LOW | safe |
 | `uptime` | seconds since start | LOW | reveals restart history; surface with care or strip |
 | `getnodeaddresses N` | addrman entries (peer IPs/ports) | MED | default deny (peer-discovery state) |

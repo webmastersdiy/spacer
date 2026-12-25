@@ -106,6 +106,14 @@ def paths():
     }
 
 
+def node_address():
+    """host:port of the test node. It is private, so it is not in this file."""
+    address = os.environ.get("LNCLI_RPCSERVER")
+    if not address:
+        sys.exit("set LNCLI_RPCSERVER to the host:port of the test node")
+    return address
+
+
 def arbiter_env():
     p = paths()
     return {
@@ -122,7 +130,7 @@ def arbiter_env():
         "CASHU_DIR": str(p["arb_wallet"]),
         "CASHU_TIMEOUT_S": "120",
         "LNCLI_BIN": str(RUNTIME / "bin" / "lncli"),
-        "LNCLI_RPCSERVER": "first-test.u.voltageapp.io:10009",
+        "LNCLI_RPCSERVER": node_address(),
         "LNCLI_TLSCERT": str(RUNTIME / "lnd" / "tls.cert"),
         "LNCLI_MACAROON": str(RUNTIME / "lnd" / "admin.macaroon"),
         "SPACER_NETWORK": "signet",
