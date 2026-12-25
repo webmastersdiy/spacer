@@ -25,11 +25,7 @@ For every variant declared in VARIANTS:
 
 Validations that pass are populated under exit-loop/; validations
 that fail leave failure artifacts on disk and the runner exits
-non-zero so the §10 iterative cycle can pick them up. Variants whose
-underlying code paths are not yet wired (e.g., happy-path send via
-the still-unwritten timing-layer executor) are absent from the
-manifest; their artifact directories therefore stay empty per §10's
-"an empty one signals not-yet-validated" convention.
+non-zero so the §10 iterative cycle can pick them up.
 
 The runner uses an in-thread arbiter rather than a subprocess for
 deterministic teardown and direct access to the arbiter-internal
@@ -51,8 +47,7 @@ refresh_snapshots precondition, whose refresh sweep
 The local petcli eCash wallet commands exercise a fake cashu CLI
 (petitioner-side, $PETCLI_CASHU_BIN) - the arbiter-side cashu
 wrapper is never reached because eCash writes stop at the gateway
-gates or the not_implemented dispatch stub. All three fakes are
-installed below.
+gates or at the acknowledgment. All three fakes are installed below.
 
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §10.
 """
@@ -347,10 +342,10 @@ os.environ["BITCOIN_CLI_TIMEOUT_S"] = "5.0"
 # mirroring the fake bitcoin-cli / fake lncli pattern with scenario
 # selection via $CASHU_SCENARIO. The ARBITER-side cashu wrapper
 # (arbiter/src/ecash.py) deliberately gets no fake here: no manifest
-# variant can reach it (eCash writes stop at the gateway gates or the
-# not_implemented dispatch stub), and leaving CASHU_BIN/CASHU_MINT_URL
-# unset means any unexpected arbiter-side mint call would error loudly
-# instead of being quietly absorbed by a fake.
+# variant can reach it (eCash writes stop at the gateway gates or at the
+# acknowledgment), and leaving CASHU_BIN/CASHU_MINT_URL unset means any
+# unexpected arbiter-side mint call would error loudly instead of being
+# quietly absorbed by a fake.
 _CASHU_FAKE_DIR = Path(tempfile.mkdtemp(prefix="exit-loop-cashu-"))
 _CASHU_FAKE = _CASHU_FAKE_DIR / "cashu"
 _CASHU_FAKE.write_text(
@@ -637,8 +632,7 @@ def _apply_precondition(precondition):
 # - ecash (SPACER_MODE=ecash): the full ladder. The Lightning surface
 #   stays on (the ladder regression variants assert it) and the eCash
 #   writes run their gate pipeline: allowance cap (fund only,
-#   doc 07 §8) -> standing approvals -> the not_implemented dispatch
-#   stub pending the timing-layer executor.
+#   doc 07 §8) -> standing approvals -> the acknowledgment.
 # - local petcli eCash wallet commands (no arbiter): petcli shells to
 #   the fake cashu ($PETCLI_CASHU_BIN) and wraps its output in the
 #   _petcli_local envelope.
@@ -896,11 +890,10 @@ VARIANTS = [
     # on the operator's standing-approvals config (GLOSSARY 'Standing
     # approvals', §6). The parked-* variants exercise the default-
     # pause path (empty config = HITL every write); the allowed-by-*
-    # variants stage a matching rule and let the call through to
-    # dispatch (which currently returns the not_implemented marker
-    # because the write executor is still a stub). These two
-    # variants together prove the standing-approvals gate fires
-    # AFTER the registry and is distinct from the unknown-op HITL.
+    # variants stage a matching rule and let the call through to the
+    # timing layer. These two variants together prove the
+    # standing-approvals gate fires AFTER the registry and is distinct
+    # from the unknown-op HITL.
     {
         "path": ("submit", "manage-bitcoin", "parked-no-standing-approval"),
         "petcli_args": [
@@ -952,9 +945,8 @@ VARIANTS = [
             "standing-approval rule matches (op + destination + amount "
             "under max). Both gates pass; the gateway enqueues the write "
             "on the timing layer and acknowledges with an opaque handle "
-            "(status 'received') - the real executor path, no "
-            "not_implemented stub - which the petitioner later polls for "
-            "the drained on-chain result. arbiter-events.log must "
+            "(status 'received'), which the petitioner later polls for "
+            "the on-chain result. arbiter-events.log must "
             "contain standing_approval_match and decision_allow."
         ),
     },
@@ -1532,8 +1524,7 @@ VARIANTS = [
             "amount_msats=1_000_000 rounds up to 1000 sats; "
             "max_amount_sats=50000 admits it. Both gates pass; the "
             "gateway enqueues the write and acknowledges with a handle "
-            "(status 'received') - the real executor path, no "
-            "not_implemented stub. arbiter-events.log contains "
+            "(status 'received'). arbiter-events.log contains "
             "standing_approval_match and decision_allow."
         ),
     },
@@ -2084,11 +2075,11 @@ def _run_variant(variant):
 
         # Bitcoind / LND infrastructure events. Read variants dispatch
         # against the fake backend binaries installed at module-import
-        # time; write variants stop at a gateway gate or the
-        # not_implemented dispatch stub before reaching a backend
-        # module. The runner does not capture per-variant fake-binary
-        # stdout (the fake's reply lands in the petcli response and is
-        # therefore already in result.json); the log records which
+        # time; write variants stop at a gateway gate or at the
+        # acknowledgment before reaching a backend module. The runner
+        # does not capture per-variant fake-binary stdout (the fake's
+        # reply lands in the petcli response and is therefore already in
+        # result.json); the log records which
         # deployment mode this variant ran under so a non-AI reviewer
         # can tell at a glance.
         if not variant.get("uses_arbiter", True):
@@ -2114,7 +2105,7 @@ def _run_variant(variant):
                 "fake bitcoin-cli at $BITCOIN_CLI_BIN, and the petcli "
                 "read itself never touches a backend; write variants stop "
                 "at the recipient-address-registry / standing-approvals "
-                "gates or the not_implemented dispatch stub before "
+                "gates or at the acknowledgment before "
                 "reaching bitcoin.py; Lightning- and eCash-extension ops "
                 "refuse at the mode gate (decision_refuse_mode). "
                 "arbiter/src/lnd.py and arbiter/src/ecash.py are never "
@@ -2130,8 +2121,8 @@ def _run_variant(variant):
                 "(the LND wallet backs query_balance in this mode, and "
                 "query_channels always) against the fake lncli at "
                 "$LNCLI_BIN; eCash writes stop at the allowance / "
-                "standing-approvals gates or the not_implemented dispatch "
-                "stub before any mint call - arbiter/src/ecash.py is "
+                "standing-approvals gates or at the acknowledgment "
+                "before any mint call - arbiter/src/ecash.py is "
                 "imported only for the fund_ecash allowance lookup and no "
                 "cashu subprocess ever runs (CASHU_BIN / CASHU_MINT_URL "
                 "are deliberately unset; an unexpected arbiter-side mint "
@@ -2147,8 +2138,8 @@ def _run_variant(variant):
                 "query_channels always) against the fake lncli at "
                 "$LNCLI_BIN, and the petcli read itself never touches a "
                 "backend; Lightning writes stop at the registry / "
-                "standing-approvals gates or the not_implemented dispatch "
-                "stub; eCash-extension ops refuse at the mode gate "
+                "standing-approvals gates or at the acknowledgment; "
+                "eCash-extension ops refuse at the mode gate "
                 "(decision_refuse_mode - the eCash rung is its own "
                 "opt-in; arbiter/src/ecash.py stays unimported, the "
                 "runner asserts it). No live bitcoind / LND / mint "
