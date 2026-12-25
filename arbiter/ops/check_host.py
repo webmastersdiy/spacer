@@ -152,13 +152,18 @@ def check_node():
 def check_mint():
     if os.environ.get("SPACER_MODE") != "ecash":
         return
-    yield OK, f"the mint is {ecash._mint_url()}"
+    said = ecash.info()
     pinned = (ROOT / "config" / "cashu-pin.yaml").read_text().rsplit("cashu_pin_version:", 1)[1].strip()
-    if f"Version: {pinned}" in ecash.info():
+    if f"Version: {pinned}\n" in said:
         yield OK, f"cashu is version {pinned}, as tested"
     else:
         yield FIX, f"cashu is not version {pinned}: its messages may read differently"
-    yield OK, f"the AI may hold up to {ecash.allowance_sats():,} sats of eCash"
+    if "Supported NUTS" in said:
+        yield OK, f"the mint {ecash._mint_url()} answers"
+    else:
+        yield FIX, f"the mint does not answer: {said.strip().splitlines()[-1]}"
+    sats = ecash.allowance_sats()
+    yield (OK if sats else LOOK), f"the AI may hold up to {sats:,} sats of eCash"
 
 
 def check_config():

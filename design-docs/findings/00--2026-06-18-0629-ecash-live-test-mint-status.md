@@ -35,6 +35,11 @@ So funded 5,000 != credited ~4,900, ~98% of which is the deliberate reserve, ~1-
 
 ## 3. CLI-surface verification status - verified (nutshell 0.18.1)
 
+**2026-12-25: the pin moved to 0.21.0.** 0.18.1 cannot claim a token that a newer wallet made at a mint with the longer keyset ids of 2026. In the table below one thing changed: `send` has no `-y` any more, so `--yes` goes before the command. What the move turned up, with a 0.21.0 mint on one machine:
+
+- **A mint that charges for every coin refuses some melts, and would refuse them forever.** The wallet adds the mint's fee to the amount without noticing that the new amount can take more coins. At nutshell's default fee (0.1 sat per coin) that hit 45 of 276 melts from an empty wallet, and 5,000 sat every time. An invoice one or two sats smaller always went through, so the executor asks for one sat less with every try.
+- **`pip install cashu` fails** on any machine, over a library that only a mint needs. `arbiter/ops/cashu-requirements.txt` is the way around.
+
 Exercised against the live mint at sp-uy29gy/sp-uwa0v0. nutshell prints human-oriented text (not JSON) for every call except `decode` (JSON), so the executor parses stdout. Confirmed surface:
 
 | Purpose | arbiter `ecash.py` call | note |

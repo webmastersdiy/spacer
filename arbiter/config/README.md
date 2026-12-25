@@ -29,6 +29,5 @@ HITL approvals. A change takes effect on the next request; only
   `denominations.yaml.example`.
 
 `cashu-pin.yaml` is the exception: repo-tracked, not the operator's. It
-pins the nutshell (cashu) CLI version the eCash parse contract was
-verified against (design doc 10 §3); bump it only together with a rerun
-of `../ops/mint_contract_test.py` against the new CLI.
+names the one version of the eCash wallet that is tested; how to move to
+another: `../ops/README.md`.

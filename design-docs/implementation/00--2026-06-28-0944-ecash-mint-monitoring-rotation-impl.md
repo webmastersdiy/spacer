@@ -33,13 +33,10 @@ Measurement references are signet / Mutinynet / test-mint; no mainnet.
 ## 2. Build-time contract test (doc 10 §3, §8) - landed
 
 Landed as `arbiter/ops/mint_contract_test.py` (sp-xha), pinned via
-`config/cashu-pin.yaml`; **the module docstring is the spec**. Three
-layers: parser fixtures (always run), a version pin (`cashu info` must
-equal the pinned version, so an unreviewed CLI bump fails the build),
-and a live ephemeral FakeWallet nutshell mint driven through the
-arbiter's own `ecash.py` - covering the pending-exit-0 melt trap and
-DLEQ (presence asserted on send; bit-flipped proofs rejected, the
-intact original accepted as the control). Runs on every arbiter build.
+`config/cashu-pin.yaml`; **the module docstring is the spec**. Whether a
+melt settled is no longer read from the CLI's text (our own LND says
+so), so what the test holds down is a round trip by the executor itself,
+and DLEQ.
 
 ## 3. Monitoring runtime (doc 10 §3, §4)
 

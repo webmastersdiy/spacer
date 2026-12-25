@@ -355,6 +355,7 @@ _CASHU_FAKE.write_text(
 # "funded"). Values are deterministic so result.json artifacts are
 # byte-stable across runs.
 scenario="${CASHU_SCENARIO:-funded}"
+[ "$1" = --yes ] && shift
 case "$1" in
   balance)
     case "$scenario" in

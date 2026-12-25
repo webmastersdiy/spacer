@@ -1,17 +1,14 @@
-# Pinned nutshell (cashu) CLI version for the eCash extension.
+# The one version of the cashu CLI (nutshell) that the arbiter works with.
 #
-# The arbiter parses this CLI's human-oriented stdout at two
-# load-bearing points (design doc 10 §3): the melt-settlement line
-# that distinguishes a settled defund from the pending-exit-0 trap
-# (M1, executor._melt_settled), and DLEQ verification at receive
-# (M2). Both were verified against exactly this version (doc 08
-# findings, sp-uwa0v0 / sp-uy29gy).
+# The arbiter reads this CLI's human-oriented output, and relies on it to
+# reject a counterfeit proof (design doc 10 §3). Both change between
+# versions without a word. So ../ops/mint_contract_test.py fails the build
+# for any other version than this one, and ../bin/check reports it on the
+# arbiter's own computer.
 #
-# The build-time contract test (../ops/mint_contract_test.py) fails
-# the build when the installed CLI reports any other version, so a
-# CLI upgrade is forced through a reviewed pin bump here - and the
-# same test then re-verifies the new CLI's output against the
-# parsers. Unlike the operator-local YAML in this directory, this
-# file is repo-tracked: the pin is part of the parse contract, not
-# deployment-site configuration.
-cashu_pin_version: 0.18.1
+# To move on: install the new version, change the number here and the list
+# in ../ops/cashu-requirements.txt, and let that test decide.
+#
+# Unlike the operator's files in this directory, this one belongs to the
+# repository.
+cashu_pin_version: 0.21.0

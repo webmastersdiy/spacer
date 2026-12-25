@@ -311,7 +311,7 @@ def main():
             """#!/bin/sh
 case "$1" in
   balance) printf 'Balance: 2500 sat\\n';;
-  send) printf 'cashuBfakesmokevector\\n';;
+  --yes) [ "$2 $3 $4" = "send -d 500" ] && printf 'cashuBfakesmokevector\\n';;
   receive) printf 'Received 1000 sat\\n';;
   info) printf 'Version: nutshell/fake\\n';;
   *) echo "unknown command: $1" >&2; exit 64;;

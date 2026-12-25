@@ -156,10 +156,16 @@ elif me == "cashu":
         print(json.dumps({{"m": "https://mint.example.test", "u": "sat", "t": [{{"i": "00", "p": [{{"a": int(words[1].split("_")[-1])}}]}}]}}))
     elif words[0] == "receive":
         print("Received tokens.")
+    elif words[0] == "info":
+        print("Version: " + conf.get("cashu_version", "0.1") + "\nMints:")
+        print("no connection" if conf.get("mint_down") else "        - Supported NUTS: NUT-4")
     elif words[0] == "pay":
+        sats = invoice_msat(words[-1]) // 1000
+        if sats == 4850:  # so does a real one, see melt() in the executor
+            print("Error paying invoice: not enough inputs provided for melt."); sys.exit()
         if not conf.get("mint_lies"):
-            pay("melt", invoice_msat(words[-1]) // 1000, words[-1])
-        print("Invoice paid. (Preimage: 00) (fee 1 sat)")
+            pay("melt", sats, words[-1])
+        print("Invoice paid. (Preimage: 00).")
     else:
         sys.exit("fake cashu: unknown " + words[0])
 '''
@@ -407,7 +413,7 @@ def good_day_with_ecash(rig):
     assert back == {"status": "defunded", "amount_sats": 5000}, back
     assert r.outcome(r.ask(op="fund_ecash", amount_sats=1000)["handle"])["status"] == "funded"
     paid = [(p["what"], p["sats"]) for p in r.payments()]
-    assert paid == [("lightning", 5000), ("melt", 4850), ("lightning", 1000)], paid
+    assert paid == [("lightning", 5000), ("melt", 4849), ("lightning", 1000)], paid
 
 
 @case
@@ -938,23 +944,27 @@ def host_check(rig):
     """arbiter/bin/check passes on a good setup and names what is wrong."""
     r = rig()
     r.register(ADDRESS_A)
+    r.allowance(5000)
     root = _deployed(r)
+    r.node(cashu_version=(REPO / "arbiter/config/cashu-pin.yaml").read_text().split()[-1])
 
-    def check():
+    def check(mode):
         return subprocess.run(
             [sys.executable, str(root / "ops/check_host.py")],
-            env=r.env, capture_output=True, text=True, timeout=60,
+            env={**r.env, "SPACER_MODE": mode}, capture_output=True, text=True, timeout=60,
         )
-    good = check()
-    assert good.returncode == 0, good.stdout + good.stderr
-    assert "50,000 sats" in good.stdout and "1 destinations" in good.stdout, good.stdout
+    for mode in ("onchain", "ecash"):
+        good = check(mode)
+        assert good.returncode == 0, good.stdout + good.stderr
+        assert "50,000 sats" in good.stdout and "1 destinations" in good.stdout, good.stdout
+    assert "mint.example.test answers" in good.stdout, good.stdout
     before = len(r.events())
     r.approve(None, text="approvals:\n  - op: manage_bitcoin\n    destination: any\n")
-    r.node(chain="main")
+    r.node(chain="main", mint_down=True)
     os.chmod(root, 0o755)
-    bad = check()
-    assert bad.returncode == 1 and bad.stdout.count("\nFIX") == 3, bad.stdout + bad.stderr
-    for problem in ("not signet", "max_amount_sats", "chmod 700"):
+    bad = check("ecash")
+    assert bad.returncode == 1 and bad.stdout.count("\nFIX") == 5, bad.stdout + bad.stderr
+    for problem in ("not signet", "max_amount_sats", "chmod 700", "not version", "mint does not answer"):
         assert problem in bad.stdout, (problem, bad.stdout)
     assert len(r.events()) == before, "the check wrote to the audit log"
 

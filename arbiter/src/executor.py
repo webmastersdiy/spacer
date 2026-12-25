@@ -96,10 +96,8 @@ class NotSent(Exception):
 # === nutshell stdout parsers ========================================
 #
 # The cashu wrapper (ecash.py) returns raw human-oriented stdout and
-# defers parsing to here (doc 07 §2). These parsers are pinned to the
-# nutshell 0.18.1 CLI surface verified at sp-uy29gy against the live
-# cashu.mutinynet.com mint (whose advertised version is Nutshell/0.18.1
-# - the client is version-matched so the keyset/quote schemas line up).
+# defers parsing to here (doc 07 §2). They are tested against the version
+# in config/cashu-pin.yaml by ops/mint_contract_test.py.
 # A shape a parser cannot read raises EcashParseError, which the
 # handler turns into a uniform failed result plus an audit event,
 # rather than guessing a wrong amount.
@@ -120,10 +118,6 @@ _QUOTE_ID_RE = re.compile(r"--id\s+(\S+)")
 # followed by base64url. Require a run so the literal word "cashuB" in
 # prose never matches.
 _TOKEN_RE = re.compile(r"(cashu[AB][A-Za-z0-9_=-]{20,})")
-# `cashu pay` melt output carries a fee like `... (fee 2 sat)`.
-# Best-effort: absence is not an error (fee accounting is operator
-# bookkeeping, doc 07 §10.4).
-_FEE_RE = re.compile(r"fee[:\s]+([0-9]+)\s*sat", re.IGNORECASE)
 
 
 def _parse_mint_quote(stdout):
@@ -143,12 +137,6 @@ def _parse_token(stdout):
     if not matches:
         raise EcashParseError("could not parse cashu token from send output")
     return max(matches, key=len)
-
-
-def _parse_fee_sat(stdout):
-    """Best-effort melt fee in sat from `cashu pay` output, or None."""
-    m = _FEE_RE.search(stdout)
-    return int(m.group(1)) if m else None
 
 
 def _norm_mint_url(url):
@@ -386,7 +374,7 @@ def _execute_fund_ecash(handle, params):
     _mint_gap()
 
     _keep_trying(lambda: ecash.mint(amount_sats, quote_id))
-    token = _parse_token(ecash.send(amount_sats))
+    token = _keep_trying(lambda: _parse_token(ecash.send(amount_sats)))
     # Fee accounting (doc 07 §10.4: funded != received). The LN routing
     # fee is operator cost, audit-logged, not deducted from the float.
     audit.record(
@@ -427,21 +415,35 @@ def _execute_defund_ecash(handle, params):
 
     _start(handle, "defund_ecash", params, claimed_sats=claimed_sats)
     ecash.receive(token)
-    _mint_gap()
-    bolt11, payment_hash = lnd.addinvoice(invoice_sats)
-    _mint_gap()
-    try:
-        wallet_says = ecash.pay(bolt11)
-    except ecash.EcashError as e:
-        wallet_says = str(e)
+    payment_hashes = []
+    wallet_says = ""
 
-    def credited():
-        invoice = lnd.lookupinvoice(payment_hash)
-        if invoice.get("state") != "SETTLED":
+    def arrived_sats():
+        ours = [lnd.lookupinvoice(h) for h in payment_hashes]
+        return sum(int(i["amt_paid_sat"]) for i in ours if i.get("state") == "SETTLED")
+
+    def melt():
+        """One try to be paid by the mint; returns the sats that arrived.
+
+        At a mint that charges for every coin, the wallet at times plans
+        a few sats too little, and the mint refuses. It would refuse the
+        same amount again, so each try asks for one sat less. A try too
+        many does no harm: it moves our own eCash to our own node. But a
+        mint that claims to have paid gets no second chance."""
+        nonlocal wallet_says
+        if not arrived_sats() and "Invoice p" not in wallet_says:  # paid, pending
+            _mint_gap()
+            bolt11, payment_hash = lnd.addinvoice(max(1, invoice_sats - len(payment_hashes)))
+            payment_hashes.append(payment_hash)
+            try:
+                wallet_says = ecash.pay(bolt11)
+            except ecash.EcashError as e:
+                wallet_says = str(e)
+        if not arrived_sats():
             raise lnd.LndError(f"the melt has not paid us: {wallet_says.strip()[-100:]}")
-        return int(invoice["amt_paid_sat"])
+        return arrived_sats()
 
-    credited_sats = _keep_trying(credited)  # the payment can still be on its way
+    credited_sats = _keep_trying(melt)  # a payment can also still be on its way
 
     # Ledger: the gross claimed value left the float (doc 07 §8).
     ecash.record_defunded(handle, claimed_sats)
@@ -451,7 +453,7 @@ def _execute_defund_ecash(handle, params):
             "handle": handle,
             "claimed_sats": claimed_sats,
             "credited_sats": credited_sats,
-            "melt_fee_sat": _parse_fee_sat(wallet_says),
+            "payment_hashes": payment_hashes,
         },
     )
     return {"status": "defunded", "amount_sats": claimed_sats}
@@ -479,8 +481,7 @@ def _decode_and_pin(ecash, token):
 
 def _token_mint_and_value(decoded):
     """Return (set of mint URLs, total sats) from a `cashu decode` dict,
-    handling both serialization shapes (verified against nutshell 0.18.1
-    at sp-uy29gy):
+    handling both serialization shapes:
 
     - V4 cashuB (the current default): compact keys - top-level "m" is
       the mint URL, "u" the unit, "t" a list of {"i": keyset, "p":
@@ -717,11 +718,11 @@ if __name__ == "__main__":
 
     work = Path(tempfile.mkdtemp(prefix="arbiter-executor-smoke-"))
     fakes = {
-        # cashu: outputs mirror the verified nutshell 0.18.1 formats.
+        # cashu: outputs mirror the formats of the tested version.
         # `decode` shows the pinned mint, unless the token contains
         # "foreign", and sats, unless it contains "dollars".
         "cashu": """#!/bin/sh
-case "$1" in --host=*) shift;; esac
+while [ $# -gt 0 ]; do case "$1" in --*) shift;; *) break;; esac; done
 cmd="$1"; shift
 case "$cmd" in
   invoice)
@@ -732,8 +733,12 @@ case "$cmd" in
     esac;;
   send) printf 'cashuBfakedleqhandofftokenvectorAAABBBCCCDDD\\n';;
   receive) echo receive >> "$FAKES/moved"; printf 'Received tokens.\\nBalance: 5000 sat\\n';;
-  pay) [ -e "$FAKES/no_answer" ] && { echo "timeout" >&2; exit 1; }
-       printf 'Paying Lightning invoice ... Invoice paid. (Preimage: deadbeef01) (fee 3 sat).\\n';;
+  pay) sats=$(echo "$1" | sed 's/lntbs\\([0-9]*\\)n1.*/\\1/')
+       [ "$sats" = 4850 ] && { echo "Error paying invoice: not enough inputs provided for melt."; exit; }
+       [ -e "$FAKES/mint_lies" ] || touch "$FAKES/paid$sats"
+       echo pay >> "$FAKES/melts"
+       [ -e "$FAKES/no_answer" ] && { echo "timeout" >&2; exit 1; }
+       printf 'Paying Lightning invoice ... Invoice paid. (Preimage: deadbeef01).\\n';;
   decode)
     case "$*" in *foreign*) mint=https://evil.example.test;; *) mint=https://mint.example.test;; esac
     case "$*" in *dollars*) unit=usd;; *) unit=sat;; esac
@@ -755,8 +760,10 @@ case "$1" in
       *hangup*) echo "Unavailable" >&2; exit 1;;
     esac
     printf '{"status":"SUCCEEDED","payment_preimage":"ab","fee_msat":"1100"}';;
-  addinvoice) printf '{"r_hash":"cd","payment_request":"lntbs4850n1pexampledefundinvoice","add_index":"9"}';;
-  lookupinvoice) printf '{"state":"%s","amt_paid_sat":"4850"}' "$(cat "$FAKES/our_invoice")";;
+  addinvoice) sats=${2#--amt=}
+    printf '{"r_hash":"%s","payment_request":"lntbs%sn1pexampledefundinvoice","add_index":"9"}' "$sats" "$sats";;
+  lookupinvoice) [ -e "$FAKES/paid$2" ] && state=SETTLED || state=OPEN
+    printf '{"state":"%s","amt_paid_sat":"%s"}' "$state" "$2";;
   estimatefee) printf '{"fee_sat":"%s","sat_per_vbyte":"2"}' "$(cat "$FAKES/fee")";;
   sendcoins) echo "$*" >> "$FAKES/moved"
     printf '{"txid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}';;
@@ -779,7 +786,6 @@ esac
         (work / name).chmod(0o755)
     (work / "fee").write_text("282")
     (work / "inbound").write_text("30000")
-    (work / "our_invoice").write_text("SETTLED")
     os.environ.update({
         "FAKES": str(work),
         "SPACER_TIMING_MODE": "test",
@@ -873,8 +879,6 @@ esac
             "Balance: 0 sat\nInvoice: lntbs50n1pabc\n...: cashu invoice 5 --id ABC_123\n"
         ) == ("lntbs50n1pabc", "ABC_123")
         assert _parse_token("Token:\ncashuBdeadbeefdeadbeefdeadbeef0123\n").startswith("cashuB")
-        assert _parse_fee_sat("Paid invoice (fee 7 sat).") == 7
-        assert _parse_fee_sat("no fee here") is None
         assert (_melt_fee_reserve(5000), _melt_fee_reserve(10)) == (150, 10)
         assert (max_lightning_fee_sats(500), max_lightning_fee_sats(5000)) == (10, 50)
         # Both decode shapes: V4 (compact m/t/p/a) and V3.
@@ -912,7 +916,8 @@ esac
         payload, _ = run("defund_ecash", {"token": "cashuBgoodtoken"})
         assert payload == {"status": "defunded", "amount_sats": 5000}, payload
         assert ecash.outstanding_sats() == 0
-        assert last("ecash_defund_executed")["credited_sats"] == 4850
+        done = last("ecash_defund_executed")
+        assert done["credited_sats"] == 4849 and done["payment_hashes"] == ["4850", "4849"], done
 
         # --- nothing may move: the answer changed since the gateway --
         run_twice, token = submit("manage_bitcoin", {"amount_sats": 500}, "tb1qonce")
@@ -957,11 +962,14 @@ esac
 
         # --- a defund: our node decides whether it was paid ----------
         (work / "inbound").write_text("30000")
-        (work / "our_invoice").write_text("OPEN")  # while the wallet says "Invoice paid"
+        (work / "paid4849").unlink()
+        (work / "melts").unlink()
+        (work / "mint_lies").touch()
         unknown("defund_ecash", {"token": "cashuBgood"}, reason="has not paid us")
         assert ecash.outstanding_sats() == 5000
-        (work / "our_invoice").write_text("SETTLED")
-        (work / "no_answer").touch()  # and now the wallet does not know
+        assert (work / "melts").read_text() == "pay\n", "it must not get more of our coins"
+        (work / "mint_lies").unlink()
+        (work / "no_answer").touch()  # paid, but the wallet does not know
         assert run("defund_ecash", {"token": "cashuBgood"})[0]["status"] == "defunded"
         assert ecash.outstanding_sats() == 0
 

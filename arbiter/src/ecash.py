@@ -22,10 +22,10 @@ dir explicitly so a non-AI reviewer can audit exactly what executes
 lncli does (doc 07 §2).
 
 Wallet selection is by CASHU_DIR alone - the default nutshell wallet,
-no `--wallet NAME`. A named wallet is deliberately avoided: nutshell
-0.18.1's `receive` ignores `--wallet` and writes the swapped-in proofs
+no `--wallet NAME`. A named wallet is deliberately avoided: `receive`
+of nutshell 0.18.1 ignored `--wallet` and wrote the swapped-in proofs
 to the default wallet's DB while `balance`/`pay` read the named one, so
-a defund would melt against an empty named wallet (verified live at
+a defund melted against an empty named wallet (seen live at
 sp-uwa0v0). One wallet per CASHU_DIR keeps every op - mint, send,
 receive, melt - on the same DB; deployment isolation is the data dir.
 
@@ -38,22 +38,16 @@ swap-claim runs against the pinned mint (the wallet only talks to
 the configured mint; the mint-pin check is executor-time because
 only the wallet can decode the token's embedded mint URL).
 
-nutshell CLI surface (VERIFIED against nutshell 0.18.1 at sp-uy29gy,
-the client version matched to the cashu.mutinynet.com mint's
-advertised Nutshell/0.18.1): the subcommand names and flags below
-were exercised against a real nutshell install and the live mint.
-Confirmed: `balance`, `invoice <amt> --no-check` (request a mint
-quote: prints the bolt11 to pay and a quote id) / `invoice <amt>
---id <quote>` (issue once the quote is paid), `pay -y <bolt11>`
-(melt), `send -y -d <amt>` (serialize a DLEQ handoff token),
-`receive <token>`, `decode <token>` (JSON), `info`. Corrections
-folded in from the originally-assumed surface: `pay` and `send` need
--y because the arbiter has no operator at the cashu stdin (the
-prompt would block), `send` takes -d so the handoff token carries
-DLEQ proofs (doc 07 §2), and `decode` (JSON) is the executor's
-offline mint-pin check (doc 07 §2). All calls except `decode` still
-return raw human-oriented stdout; the executor parses it (the live
-formats are pinned in arbiter/src/executor.py's parse helpers).
+nutshell CLI surface: `balance`, `invoice <amt> --no-check` (request
+a mint quote: prints the bolt11 to pay and a quote id) / `invoice
+<amt> --id <quote>` (issue once the quote is paid), `pay <bolt11>`
+(melt), `send -d <amt>` (serialize a DLEQ handoff token), `receive
+<token>`, `decode <token>` (JSON), `info`. All calls except `decode`
+return raw human-oriented stdout; the executor parses it. The options
+and the texts change between versions, so config/cashu-pin.yaml names
+the one that is tested, and ops/mint_contract_test.py tests it. An old
+one fails in the handover: 0.18.1 cannot claim a token that a newer
+wallet made, once the mint uses the longer keyset ids of 2026.
 
 Timing discipline at the mint boundary: the mint is an EXTERNAL
 third party, outside the trusted boundary that bitcoind and LND sit
@@ -151,19 +145,21 @@ def _run(*args):
     flow through without shell-metacharacter expansion. Every argv
     element is stringified explicitly.
 
-    One connection flag (--host for the pinned mint URL) is always
-    prepended, and the wallet data dir is pinned via the CASHU_DIR
+    Two flags are always prepended: --host for the pinned mint URL, and
+    --yes, because nobody sits at the wallet's stdin to answer a
+    question (the operator's channel is the console, not this
+    subprocess). The wallet data dir is pinned via the CASHU_DIR
     environment variable nutshell reads - set explicitly on the
     subprocess so an inherited value cannot silently redirect the
-    wallet. No --wallet is passed: the default nutshell wallet is used
-    (see the module docstring - a named wallet breaks `receive` in
-    nutshell 0.18.1), and CASHU_DIR alone provides isolation. A reviewer
+    wallet. No --wallet is passed (see the module docstring); CASHU_DIR
+    alone provides isolation. A reviewer
     can read this single _run helper and know the entire connection
     surface, exactly as with lnd.py's _run.
     """
     cmd = [
         str(_bin_path()),
         f"--host={_mint_url()}",
+        "--yes",
     ] + [str(a) for a in args]
     env = dict(os.environ)
     env["CASHU_DIR"] = str(_wallet_dir())
@@ -189,10 +185,11 @@ def _run(*args):
         # or token fragments. Retained inside the exception so the
         # dispatch layer can audit-log the cause; the petitioner only
         # ever sees the uniform refusal. Truncated to discourage any
-        # caller from surfacing it verbatim.
+        # caller from surfacing it verbatim; the reason is at the end,
+        # after the wallet's log lines.
         raise EcashError(
             f"cashu exited {result.returncode}: "
-            f"{result.stderr.strip()[:200]}"
+            f"{result.stderr.strip()[-200:]}"
         )
     return result.stdout
 
@@ -229,15 +226,11 @@ def send(amount_sat):
     cashuB token string (printed on stdout): the fund flow's handoff
     artifact, deposited in the result registry for the petitioner.
 
-    Flags (verified against nutshell 0.18.1 at sp-uy29gy):
-    - -y: skip nutshell's interactive confirmation. The arbiter has no
-      operator at the cashu stdin (the operator-facing channel is the
-      console, not this subprocess), mirroring lnd.payinvoice's -f.
-    - -d: embed DLEQ proofs (NUT-12) in the token so the petitioner's
-      wallet can verify it offline (doc 07 §2: DLEQ mandatory in both
-      wallets). Without it a malicious mint's per-client signing could
-      tag the handoff token undetectably."""
-    return _run("send", "-y", "-d", int(amount_sat))
+    -d embeds DLEQ proofs (NUT-12) in the token so the petitioner's
+    wallet can verify it offline (doc 07 §2: DLEQ mandatory in both
+    wallets). Without it a malicious mint's per-client signing could tag
+    the handoff token undetectably."""
+    return _run("send", "-d", int(amount_sat))
 
 
 def receive(token):
@@ -250,13 +243,8 @@ def receive(token):
 
 def pay(bolt11):
     """Melt wallet proofs to pay a bolt11 invoice: the defund flow's
-    exit leg, paying an invoice from the arbiter's own LND node.
-
-    -y skips nutshell's interactive melt confirmation (verified against
-    nutshell 0.18.1 at sp-uy29gy): the arbiter has no operator at the
-    cashu stdin, so the prompt would otherwise block forever, the
-    eCash analogue of lnd.payinvoice's -f."""
-    return _run("pay", "-y", bolt11)
+    exit leg, paying an invoice from the arbiter's own LND node."""
+    return _run("pay", bolt11)
 
 
 def decode(token):
@@ -276,9 +264,10 @@ def decode(token):
 
 
 def info():
-    """Return wallet / mint info output. Static discovery; the
-    executor's pre-flight uses it the way lnd.getinfo() is used."""
-    return _run("info")
+    """Return what the wallet and the mint say about themselves, for
+    ops/check_host.py. An unreachable mint is not an error here; its
+    lines are just missing."""
+    return _run("info", "--mint")
 
 
 # === Allowance and outstanding-float ledger =========================
@@ -467,7 +456,7 @@ if __name__ == "__main__":
 echo "CASHU_DIR=$CASHU_DIR $@" >> {argv_log}
 while [ $# -gt 0 ]; do
   case "$1" in
-    --host=*|--wallet=*) shift;;
+    --host=*|--yes) shift;;
     *) break;;
   esac
 done
@@ -485,7 +474,7 @@ case "$1" in
     printf 'Received 1000 sat\\n'
     ;;
   pay)
-    printf 'Paid 1000 sat (fee 2 sat)\\n'
+    printf 'Paying Lightning invoice ... Invoice paid.\\n'
     ;;
   info)
     printf 'Version: nutshell/fake\\nMint URL: https://mint.example.test\\n'
@@ -527,12 +516,12 @@ esac
         assert "Quote id" in out, out
         assert send(500).strip() == "cashuBfakesmokevector"
         assert "Received" in receive("cashuBfakesmokevector")
-        assert "Paid" in pay("lnbc10n1pfakeinvoice")
+        assert "Invoice paid" in pay("lnbc10n1pfakeinvoice")
         assert "nutshell" in info()
 
         # decode emits JSON (unlike the human-text wallet calls); the
         # executor parses the embedded mint URL for the mint-pin check
-        # and the proof amounts. The -y / -d flags reach send's argv.
+        # and the proof amounts.
         import json as _json_dec
         parsed = _json_dec.loads(decode("cashuBfakesmokevector"))
         assert parsed["token"][0]["mint"] == "https://mint.example.test", parsed
@@ -542,15 +531,12 @@ esac
         # wallet dir pinned via CASHU_DIR on the subprocess env, args
         # stringified and propagated without shell expansion.
         argv = argv_log.read_text()
-        assert "--host=https://mint.example.test" in argv, argv
-        # No --wallet: the default nutshell wallet is used (a named
-        # wallet breaks `receive` in nutshell 0.18.1). CASHU_DIR alone
-        # isolates the wallet.
+        assert "--host=https://mint.example.test --yes balance" in argv, argv
         assert "--wallet" not in argv, argv
         assert f"CASHU_DIR={work / 'wallet'}" in argv, argv
         assert "invoice 1000 --no-check" in argv, argv
         assert "invoice 1000 --id q_fake01" in argv, argv
-        assert "send -y -d 500" in argv, argv
+        assert "send -d 500" in argv, argv
 
         # Missing mint URL must raise before any subprocess runs: the
         # mint is operator-pinned with no default.

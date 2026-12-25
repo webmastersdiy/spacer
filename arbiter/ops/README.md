@@ -10,7 +10,8 @@ Installing, starting, snapshotting and auditing a deployed arbiter.
 | `snapshot.sh` | The per-minute [git snapshot](../../design-docs/origin/06--2026-05-24-0623-arb-auditability.md). |
 | `spacer-arbiter-snapshot.*`, `snapshot.launchd.plist` | What runs it: systemd (Linux) or launchd (macOS). |
 | `audit/` | The snapshot history in plain English. See `audit/README.md`. |
-| `mint_contract_test.py` | Build-time cashu CLI contract gate. See below. |
+| `cashu-requirements.txt` | The eCash wallet, exact versions. See below. |
+| `mint_contract_test.py` | Is another version of that wallet safe to use? See below. |
 
 ## Install
 
@@ -58,22 +59,42 @@ launchctl load ~/Library/LaunchAgents/spacer.arbiter.snapshot.plist
 
 `audit/arb-status` says after a minute whether the snapshots run.
 
-## Build-time mint contract test
+## The eCash wallet
 
-Design doc 10 §3 requires that a cashu CLI output drift or a DLEQ
-verification regression fail the **build**, not the M1/M2 monitoring
-signals silently at runtime. `mint_contract_test.py` is that gate:
-it pins the CLI version to `../config/cashu-pin.yaml`, asserts the
-arbiter's melt-settlement parser against a settled AND a pending
-melt driven through the real CLI (the pending-exit-0 trap), and
-asserts a corrupted-DLEQ proof is rejected at receive. Mechanics,
-layers, and environment knobs are in the script's docstring.
+Mode `ecash` needs the `cashu` program, in the one version that is tested:
 
-It runs on every exit-loop suite invocation
-(`test-harness/scripts/exit_loop_runner.py`). Checkouts without the
-pinned CLI installed run the parser-fixture layer and skip the live
-layer; an eCash deployment build sets `MINT_CONTRACT_REQUIRE_CLI=1`
-so a missing CLI is itself a failure. Bumping the nutshell version
-is therefore always a reviewed change: install the new CLI, update
-the pin, and let this test re-verify the parse contract before
-anything lands.
+```sh
+python3 -m venv ~/cashu              # Debian: apt install python3-venv
+~/cashu/bin/pip install --no-deps --require-hashes --only-binary :all: \
+    -r ~/arbiter/ops/cashu-requirements.txt
+```
+
+Then set `CASHU_BIN=/home/<account>/cashu/bin/cashu` and `CASHU_MINT_URL`
+in `config/arbiter.env`; `bin/check` compares the version. The petitioner
+needs the same program for a wallet of its own (`PETCLI_CASHU_BIN`,
+`MINT_URL`).
+
+A defund leaves up to 3 % in the arbiter's own eCash wallet: what the mint
+could have needed for its Lightning fee, but did not. It adds up. To fetch
+it, stop the arbiter and pay an invoice of your own:
+
+```sh
+CASHU_DIR=~/arbiter/ecash ~/cashu/bin/cashu --host=<mint> pay <invoice>
+```
+
+### Moving to another version
+
+The arbiter reads what this program prints for people, and relies on it
+to reject counterfeit eCash. Both can change without a word, so such a
+change must fail the build (design doc 10 §3). `mint_contract_test.py`
+sends eCash there and back with the version in `../config/cashu-pin.yaml`,
+against a mint on this computer. It runs with every exit loop, and is
+skipped where `cashu` is not installed. For the mint, the wallet's
+environment needs a few packages more:
+
+```sh
+~/cashu/bin/pip install slowapi redis grpcio-tools googleapis-common-protos zstandard
+CASHU_BIN=~/cashu/bin/cashu python3 arbiter/ops/mint_contract_test.py
+```
+
+Do that on a computer for testing, not on the arbiter's.

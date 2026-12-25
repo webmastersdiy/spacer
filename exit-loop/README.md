@@ -20,8 +20,7 @@ What the files do not show by themselves:
 - **Two gates beyond the artifacts,** no-lnd-import and no-ecash-import,
   assert that `lnd.py` and `ecash.py` stay unimported outside their modes.
 - **The mint contract** (`arbiter/ops/mint_contract_test.py`, design doc
-  10 §3) runs as part of the pass: against an ephemeral mint on this
-  machine when the pinned cashu CLI is there (`CASHU_BIN`), with recorded
-  output alone otherwise.
+  10 §3) runs as part of the pass, or shows as SKIP where the pinned
+  cashu CLI is not installed (`CASHU_BIN`).
 - **What happens after the acknowledgment,** the payment itself, is tested
   by `../test-harness/scripts/fault_loop.py`, which keeps no files.

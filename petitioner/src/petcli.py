@@ -238,6 +238,7 @@ def _run_local_cashu(cashu_args):
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,  # nobody is there to answer a question
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -271,15 +272,15 @@ def _do_advanced_ecash_balance(args):
 
 
 def _do_advanced_ecash_send(args):
-    # -y: no operator sits at the wallet's stdin (the AI drives petcli
+    # --yes: no operator sits at the wallet's stdin (the AI drives petcli
     # programmatically), so nutshell's interactive confirmation would
     # block forever - the petitioner-side mirror of the arbiter
-    # wrapper's rule (arbiter/src/ecash.py send()).
+    # wrapper's rule (arbiter/src/ecash.py _run()).
     # -d: embed DLEQ proofs in the serialized token. Doc 07 §2 makes
     # DLEQ mandatory in BOTH wallets; without it a token handed back
     # across the custody boundary (defund) carries nothing the
     # receiving wallet can verify offline.
-    _run_local_cashu(["send", "-y", "-d", args.amount_sats])
+    _run_local_cashu(["--yes", "send", "-d", args.amount_sats])
 
 
 def _do_advanced_ecash_receive(args):
@@ -589,8 +590,10 @@ def _build_parser():
             "additionally bounded by the operator's eCash allowance). "
             "balance/send/receive/info operate the local bearer "
             "wallet directly - they shell out to the petitioner-side "
-            "cashu CLI (env PETCLI_CASHU_BIN) and never touch the "
-            "arbiter."
+            "cashu CLI (env PETCLI_CASHU_BIN; nutshell 0.21.0, like the "
+            "arbiter's) and never touch the arbiter. Set MINT_URL to the "
+            "operator's mint: without it that CLI turns to a mint of its "
+            "own choice."
         ),
     )
     ecash_sub = ecash_p.add_subparsers(dest="ecash_op", metavar="<op>")
