@@ -446,9 +446,9 @@ def _apply_precondition(precondition):
       ("consume", handle, seconds_ago)
         Marks a deposited result as retrieved seconds_ago. Exercises
         the repeated-retrieval paths without a prior poll.
-      ("seed_scale_state", active_tier, active_scale, target_tier,
-                           target_scale, due_at_delta_s)
-        Direct write of the singleton scale_state row via
+      ("seed_scale_state", read_op, active_tier, active_scale,
+                           target_tier, target_scale, due_at_delta_s)
+        Direct write of one read op's cloak state via
         scale.seed_for_test(). due_at_delta_s is interpreted relative
         to now (positive = future, negative = past, None = no pending
         transition); the runner converts it to an absolute epoch
@@ -523,14 +523,14 @@ def _apply_precondition(precondition):
                 (time.time() - seconds_ago, handle),
             )
     elif op == "seed_scale_state":
-        (_, active_tier, active_scale, target_tier, target_scale,
+        (_, read_op, active_tier, active_scale, target_tier, target_scale,
          due_at_delta_s) = precondition
         due_at = (
             None if due_at_delta_s is None
             else time.time() + float(due_at_delta_s)
         )
         scale.seed_for_test(
-            active_tier, active_scale, target_tier, target_scale, due_at,
+            read_op, active_tier, active_scale, target_tier, target_scale, due_at,
         )
     elif op == "seed_registry":
         _, token, real, fmt = precondition
@@ -1031,7 +1031,7 @@ VARIANTS = [
         "description": (
             "Wallet real total 150_000 sat (0.00150000 BTC from the "
             "fake bitcoin-cli) -> natural tier T1. With no prior "
-            "scale_state row, the refresh's scale.present() call "
+            "cloak state, the refresh's scale.present() call "
             "initializes the cloak at T1 (test-mode deterministic "
             "scale 0.1) and presents 150_000 * 0.1 = 15_000 (on-grid); "
             "the read serves it verbatim. Confirms the cloak's init "
@@ -1076,7 +1076,7 @@ VARIANTS = [
             # the GLOSSARY's 'drift > range' property: real grew past
             # 100k while active_tier is still T0, presented = 150_000
             # deliberately exceeds the 0-100k window.
-            ("seed_scale_state", 0, 1.0, 1, 0.1, 3600.0),
+            ("seed_scale_state", "query_balance", 0, 1.0, 1, 0.1, 3600.0),
             ("refresh_snapshots",),
         ],
         "expected": lambda r: r == {
@@ -1085,7 +1085,7 @@ VARIANTS = [
         },
         "forbidden_audit_events": ["scale_tier_shift_applied"],
         "description": (
-            "Pending tier shift, future due_at. scale_state was seeded "
+            "Pending tier shift, future due_at. The cloak was seeded "
             "with active_tier=0 / target_tier=1 / due_at=now+1h before "
             "the snapshot refresh; present(150_000) at refresh time "
             "sees the pending transition is not yet due, uses the OLD "
@@ -1109,7 +1109,7 @@ VARIANTS = [
             # 5s AGO. The refresh's present() must auto-apply the
             # shift, audit-log scale_tier_shift_applied, and store at
             # the new scale: 150_000 * 0.1 = 15_000.
-            ("seed_scale_state", 0, 1.0, 1, 0.1, -5.0),
+            ("seed_scale_state", "query_balance", 0, 1.0, 1, 0.1, -5.0),
             ("refresh_snapshots",),
         ],
         "expected": lambda r: r == {
@@ -1119,7 +1119,7 @@ VARIANTS = [
         "expected_audit_events": ["scale_tier_shift_applied"],
         "description": (
             "Past-due tier shift applies at the epoch boundary (doc 15 "
-            "invariant 2). scale_state was seeded with active_tier=0 / "
+            "invariant 2). The cloak was seeded with active_tier=0 / "
             "target_tier=1 / due_at=now-5s; the snapshot refresh "
             "drives present(150_000), which applies the pending shift "
             "atomically (active becomes T1 / 0.1, target_* cleared, "
@@ -1243,13 +1243,13 @@ VARIANTS = [
             # A tier shift is pending but far from due when the epoch's
             # refresh runs: present(150_000) stores under the OLD T0
             # scale (drift > range), served 150_000.
-            ("seed_scale_state", 0, 1.0, 1, 0.1, 3600.0),
+            ("seed_scale_state", "query_balance", 0, 1.0, 1, 0.1, 3600.0),
             ("refresh_snapshots",),
             # The shift comes due MID-epoch (due_at rewound to the
             # past, no refresh afterwards). A live-read gateway would
             # apply it on the next present() call and move the value
             # at poll resolution - leaking the shift moment.
-            ("seed_scale_state", 0, 1.0, 1, 0.1, -5.0),
+            ("seed_scale_state", "query_balance", 0, 1.0, 1, 0.1, -5.0),
         ],
         "expected": lambda r: r == {
             "status": "ok",
