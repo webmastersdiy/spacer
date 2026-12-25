@@ -243,7 +243,7 @@ signet; every sat is a valueless test sat.
 Composed evidence slice: each op-block below is a verbatim real round-trip;
 blocks are ordered by the demo's narrative (capability, then boundary), so the
 absolute timestamps are each round-trip's real capture time, not one clock.
-Every payload is verbatim - see ../\_source/provenance.md for each slice's origin
+Every payload is verbatim - see ../\\_source/provenance.md for each slice's origin
 and the live captain-loop audit log for the untouched records.
 
 Blocks, in order:

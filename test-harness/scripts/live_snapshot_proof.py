@@ -17,12 +17,11 @@ Read-only: issues query_balance (a petitioner read) and reads the audit
 log. Spends nothing, changes no state.
 """
 import json
-import subprocess
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path.home() / "spacer-github" / "test-harness" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_sequence_runner as R
 
 AUDIT = R.paths()["audit"]
@@ -78,6 +77,7 @@ def main():
         time.sleep(POLL_INTERVAL)
 
     refreshes = read_refreshes(start_pos)
+    proven = False
     distinct = sorted({s for _, s in polls})
     print(f"\n  total polls: {len(polls)}")
     print(f"  distinct served values observed: {distinct}")
@@ -100,7 +100,8 @@ def main():
         print(f"  [{'PASS' if piecewise else 'FAIL'}] served value piecewise-constant "
               f"({len(distinct)} distinct values across {len(polls)} polls, "
               f"{len(refreshes)} refreshes)")
-    return 0
+        proven = grid_ok and band_ok and piecewise
+    return 0 if proven else 1
 
 
 if __name__ == "__main__":

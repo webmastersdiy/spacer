@@ -18,7 +18,7 @@ timing windows) capturing the raw material for the two timing demos:
      latency-normalized ack, the action_enqueued ready_at commitment,
      the executor firing inside the 5-15 s test action window, the
      result-delay deposit, an early poll returning the binary not_yet,
-     and the one successful poll after the 10-minute poll floor. Plus
+     and the one successful poll after the poll floor. Plus
      client-measured wire latencies showing every response type (read,
      pass-write, refuse-write, malformed) landing on the same 250 ms
      floor.
@@ -27,7 +27,7 @@ Unlike sequence D (a capability tour), this sequence deliberately
 submits one refused call; unlike the exit loop, everything here is the
 real gateway process, real windows, real chain. Submits and polls go
 over raw HTTP - the petitioner's exact wire view - and every round-trip
-is timed client-side. The 10-minute result-poll floor is honored: the
+is timed client-side. The result-poll floor is honored: the
 early poll is the FIRST poll on its handle (it anchors the floor), and
 the retrieving poll waits out the full floor from that anchor.
 
@@ -58,10 +58,10 @@ import tui                        # noqa: E402  (the real console renderer)
 AMOUNT_PASS = 1000
 AMOUNT_OFF_LADDER = 1234
 
-# The §4.8 poll floor (results.POLL_FLOOR_S) plus slack: the retrieving
+# The §4.8 poll floor of test mode (results.py) plus slack: the retrieving
 # poll on the passing handle waits this long after that handle's first
 # (floor-anchoring) poll.
-POLL_FLOOR_WAIT_S = 605
+POLL_FLOOR_WAIT_S = 15
 
 T_DIR = R.SESSION / "sequence-t"
 CAPTURES = Path.home() / "spacer" / "demo" / "captures"
@@ -313,8 +313,7 @@ def run():
 
     # --- wait out the poll floor, then the ONE retrieving poll -------
     wait_s = max(0, POLL_FLOOR_WAIT_S - (time.time() - t_floor_anchor))
-    R.log(f"T floor: waiting {wait_s:.0f}s (10-min poll floor from the "
-          "early poll)")
+    R.log(f"T floor: waiting {wait_s:.0f}s (poll floor from the early poll)")
     time.sleep(wait_s)
     res_b = timed_op("poll B (past the floor)", {"op": "poll", "handle": h_b},
                      timings)
@@ -450,7 +449,7 @@ Beats, in order:
   action_enqueued records the ready_at the timing layer committed to
   (hold inside the 5-15 s test action window; production is a ~12 h floor)
 - early poll at t+2 s -> binary not_yet (result_poll_unknown operator-side);
-  this first poll anchors the handle's 10-minute poll floor
+  this first poll anchors the handle's poll floor
 - manage_bitcoin_executed inside the window; result_deposit after the
   result-delay window
 - the ONE retrieving poll, {POLL_FLOOR_WAIT_S} s after the anchor ->

@@ -20,7 +20,7 @@ Subcommands:
 Unlike test-harness/scripts/exit_loop_runner.py (in-process arbiter,
 forced drains, fakes by default), this runner submits through petcli
 over HTTP to a real arbiter process and waits out the real test-mode
-action/result windows. The 10-minute result poll floor is respected by
+action/result windows. The result poll floor is respected by
 polling each handle exactly ONCE, after the operator-side audit log
 shows its result_deposit - the operator may watch arbiter state; the
 petitioner still only ever polls.
@@ -439,12 +439,20 @@ def submit_and_result(watch, args, desc, result_timeout=330):
 
 
 def expect_refused(resp, desc):
-    # Leading-underscore keys are petitioner-side annotations (petcli
-    # stamps _petcli_estimate_window_s on every submit, refusals
-    # included); only the arbiter-sent body must be the uniform shape.
-    core = {k: v for k, v in resp.items() if not k.startswith("_")}
-    if core != {"status": "refused"}:
+    if resp != {"status": "refused"}:
         raise StepError(f"{desc}: expected uniform refusal, got {resp}")
+
+
+def expect_failed(watch, args, desc, event):
+    """A write that a gate refuses is acknowledged like any other, and the
+    petitioner learns "failed" later. Which gate it was is in the audit
+    log only."""
+    _, result = submit_and_result(watch, args, desc)
+    if result != {"status": "failed"}:
+        raise StepError(f"{desc}: expected failed, got {result}")
+    if not watch.find(ev(event)):
+        raise StepError(f"{desc}: no {event} in the audit log")
+    watch.mark()
 
 
 def tui_acknowledged():
@@ -485,7 +493,7 @@ def cmd_cycle():
     # --- S0 reads ----------------------------------------------------
     watch.mark()
     est = petcli("estimate", "window")
-    if est.get("estimate_window_seconds") != 30.0:
+    if est.get("estimate_window_seconds") != 120.0:
         raise StepError(f"estimate window unexpected: {est}")
     qb = petcli("query", "balance")
     if qb.get("status") != "ok" or not isinstance(qb.get("balance_sats"), int):
@@ -622,39 +630,33 @@ def cmd_cycle():
     # Off-ladder amount refuses at the denomination gate (doc 12 G2),
     # ahead of the registry (manage_bitcoin) and the allowance (fund) -
     # even a well-formed token never gets looked up.
-    expect_refused(petcli("submit", "manage-bitcoin", "--to-token", "ABCDE4",
-                          "--amount-sats", str(OFF_LADDER)), "off-ladder manage_bitcoin")
-    watch.wait_for(ev("decision_refuse_denomination", op="manage_bitcoin"), 10,
-                   "denomination refusal (btc)")
-    expect_refused(petcli("advanced", "ecash", "fund", "--amount-sats",
-                          str(OFF_LADDER)), "off-ladder fund")
-    watch.wait_for(ev("decision_refuse_denomination", op="fund_ecash"), 10,
-                   "denomination refusal (fund)")
+    expect_failed(watch, ["submit", "manage-bitcoin", "--to-token", "ABCDE4",
+                          "--amount-sats", str(OFF_LADDER)],
+                  "off-ladder manage_bitcoin", "decision_refuse_denomination")
+    expect_failed(watch, ["advanced", "ecash", "fund", "--amount-sats", str(OFF_LADDER)],
+                  "off-ladder fund", "decision_refuse_denomination")
     # Reused (consumed) token: on-ladder amount so it passes the
     # denomination gate and reaches the registry, which refuses it used.
-    expect_refused(petcli("submit", "manage-bitcoin", "--to-token", tok_btc,
-                          "--amount-sats", "2000"), "reused token")
-    watch.wait_for(ev("decision_refuse_registry"), 10, "used-token refusal")
-    expect_refused(petcli("submit", "manage-bitcoin", "--to-token", "ZZZZZ0",
-                          "--amount-sats", "2000"), "bad checksum")
+    expect_failed(watch, ["submit", "manage-bitcoin", "--to-token", tok_btc,
+                          "--amount-sats", "2000"], "reused token", "decision_refuse_registry")
+    expect_failed(watch, ["submit", "manage-bitcoin", "--to-token", "ZZZZZ0",
+                          "--amount-sats", "2000"], "bad checksum", "decision_refuse_registry")
     # On-ladder amount over the allowance headroom -> allowance refusal.
-    expect_refused(petcli("advanced", "ecash", "fund", "--amount-sats",
-                          "5000"), "over allowance")
-    watch.wait_for(ev("decision_refuse_allowance"), 10, "allowance refusal")
+    expect_failed(watch, ["advanced", "ecash", "fund", "--amount-sats", "5000"],
+                  "over allowance", "decision_refuse_allowance")
     # On-ladder amount within allowance but over the fund standing bound
     # (1024) -> HITL park.
-    expect_refused(petcli("advanced", "ecash", "fund", "--amount-sats",
-                          "2000"), "fund past standing bound")
+    expect_failed(watch, ["advanced", "ecash", "fund", "--amount-sats", "2000"],
+                  "fund past standing bound", "decision_defer_hitl")
     quote2_out = arb_cashu("invoice", 2000, "--no-check")
     bolt11_hitl, _q2 = _parse_mint_quote(quote2_out)
     tok_hitl = registry_add(bolt11_hitl)
-    expect_refused(petcli("advanced", "manage-lightning", "--to-token",
-                          tok_hitl, "--amount-msats", "2000000"),
-                   "manage_lightning past standing bound")
-    watch.wait_for(ev("decision_defer_hitl", op="manage_lightning"), 10,
-                   "HITL park")
-    expect_refused(raw_post(json.dumps({"op": "unknown_probe_op"}).encode()),
-                   "unknown op")
+    expect_failed(watch, ["advanced", "manage-lightning", "--to-token", tok_hitl,
+                          "--amount-msats", "2000000"],
+                  "manage_lightning past standing bound", "decision_defer_hitl")
+    unknown = raw_post(json.dumps({"op": "unknown_probe_op"}).encode())
+    if unknown.get("status") != "received":
+        raise StepError(f"unknown op: {unknown}")
     watch.wait_for(ev("decision_defer_hitl", op="unknown_probe_op"), 10,
                    "unknown-op HITL park")
     expect_refused(raw_post(b"this is not json"), "malformed body")
