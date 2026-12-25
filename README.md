@@ -43,10 +43,11 @@ choices:
 | `lightning` | bitcoind + LND | internal management |
 | `ecash` | bitcoind + LND + Cashu mint | the sole external-value rail |
 
-**No mainnet yet.** Spacer is developed and live-tested entirely on
-signet / Mutinynet / test-mint, and the registry refuses mainnet
-addresses at add time - a development-phase gate, lifted only by a
-deliberate future decision.
+**One network at a time.** `SPACER_NETWORK` names it, and the default is
+`signet`. The registry refuses addresses of any other network, and the
+arbiter pays nothing unless its node is on the named one. `mainnet` has
+to be typed out. It is there for tests with small amounts of real
+bitcoin; so far spacer has run on signet / Mutinynet / a test mint only.
 
 ## Repository map
 
@@ -55,7 +56,8 @@ arbiter/          server side. src/ config/ bin/ ops/ are tracked;
                   state/ bitcoin/ lnd/ ecash/ data/ are gitignored
                   runtime (the doc 06 snapshot-audit split)
 petitioner/       client side: petcli, the protocol shim
-test-harness/     testbed wrappers, the exit-loop runner
+test-harness/     testbed wrappers, the exit loop (every command, every
+                  answer), the fault loop (what breaks in the middle)
 exit-loop/        preserved end-to-end artifacts, one dir per variant
 design-docs/      origin/ (design) · findings/ (empirical residue)
                   · implementation/ (build mechanics)
@@ -82,9 +84,15 @@ The per-doc index with one-line summaries and the authority map is
 
 Design-first, with the skeleton landed and exercised: privacy gateway,
 recipient registry (YAML), standing approvals, eCash allowance, timing
-layer (test mode), and the write executor are wired; the exit loop (42
-variants + 2 import gates) is green, and a live eCash fund/defund
-round-trip ran against `cashu.mutinynet.com`. Production timing
-windows and scale-cloak production mode are deliberately
-`NotImplementedError`-gated until the dynamic-window design (doc 09)
-lands - the safe failure mode is "does not run."
+layer (test mode), and the write executor are wired; the exit loop and
+the fault loop are green, and a live eCash fund/defund round-trip ran
+against `cashu.mutinynet.com`. Next: a Raspberry Pi.
+
+Production timing windows and scale-cloak production mode are
+deliberately `NotImplementedError`-gated until the dynamic-window design
+(doc 09) lands - the safe failure mode is "does not run." So for now the
+delays are seconds, not hours, and hide nothing from somebody who
+watches the chain. Approving a parked request by hand is not built yet
+either.
+
+To install an arbiter: [`arbiter/ops/README.md`](arbiter/ops/README.md).

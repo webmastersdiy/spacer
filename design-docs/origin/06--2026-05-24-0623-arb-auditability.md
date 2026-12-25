@@ -56,7 +56,9 @@ git add -A
 git diff --cached --quiet || git commit -q -m "snapshot: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ```
 
-It commits only when something staged actually changed (quiescent minutes produce nothing), and the UTC-timestamp message makes `git log` read chronologically without rewriting committer dates. Cadence is every minute and is the only tunable: lower risks missing an edit to an outage between save and snapshot; higher grows history without saying anything new. Reference units for both substrates ship under `arbiter/ops/` (`snapshot.sh`, `snapshot.launchd.plist`, `snapshot.service`, `snapshot.timer`, plus an install README); `snapshot.sh` derives `ARBITER_ROOT` from its own path, so the operator never edits it to deploy.
+It commits only when something staged actually changed (quiescent minutes produce nothing), and the UTC-timestamp message makes `git log` read chronologically without rewriting committer dates. Cadence is every minute and is the only tunable: lower risks missing an edit to an outage between save and snapshot; higher grows history without saying anything new. `ops/deploy.sh` installs the units.
+
+**The history is a repository of its own, in the deployed directory, and it has no remote.** `config/` holds the operator's real addresses, and this source repository is public: with the arbiter running inside a clone of it, the snapshots would put the addresses one `git push` away from the world. So the deploy script copies the code into a separate directory, and both scripts refuse to work in a repository that has a remote.
 
 ## 5. What the operator gets
 
@@ -66,7 +68,7 @@ From the arbiter console (the same KVM used for [HITL](../../GLOSSARY.md#human-i
 
 - **Repo location.** Same volume (simpler) vs. separate (survives a disk failure or a rootkit targeting the arbiter tree). Recommendation: separate, with a write-only path from the arbiter.
 - **Signing.** GPG-signed commits make history-tampering detectable but add key management on the arbiter; defer until the deployment decides where the key lives.
-- **Off-host backup.** A remote git push gives durability but adds an arbiter egress path (currently none beyond bitcoind/LND); if wanted, mirror manually from the console rather than from the arbiter.
+- **Off-host backup.** Never by a remote (§4). If wanted, copy the directory by hand at the console to an encrypted drive.
 - **Pruning.** The repo grows for years. `git gc --aggressive` is safe; dropping old commits defeats the purpose. Likely: keep all history, accept the linear disk cost.
 - **Runtime-log cross-check.** Should a snapshot capture audit-log metadata (size / hash)? Probably not - it couples two primitives that are clearer independent.
 
@@ -82,7 +84,7 @@ The primitive is only as good as the operator's willingness to look, and that ba
 - **`arb-since <when>`** - changes since a date/time (accepts `git log --since` forms: "2 days ago", "last sunday").
 - **`arb-config-only`** / **`arb-deploys-only`** - config edits only / code + binary deploys only.
 - **`arb-show <when>`** - the diff at the snapshot closest to a time.
-- **`arb-status`** - is the snapshot system healthy? Cron state (RUNNING / WARN), pending changes, last snapshot, repo size.
+- **`arb-status`** - is the snapshot system healthy? When it last ran, pending changes, last snapshot, repo size.
 - **`arb-anomalies`** - cheap heuristic checks flagging anything off; read-only, suggests follow-up `arb-show` commands.
 
 Two outputs show the plain-English style:
@@ -101,14 +103,17 @@ Today (2026-05-24):
 $ arb-anomalies
 Checking for anomalies in the last 7 days...
 
-  OK    No commits at unusual hours (00:00-06:00 UTC).
-  OK    Cron has fired every minute (no gaps over 2 minutes).
-  FLAG  bin/arb hash changed at 2026-05-23 09:08 without any src/ change in the same window.
-  FLAG  Three commits in the same minute at 2026-05-22 03:14 (UTC night hours).
+  FLAG  1 commit at unusual hours (00:00-06:00).
+  FLAG  1 bin/ swap without matching src/ changes.
+  OK    No commits mixing config edits with deploys.
 
-2 flags. Review with:
-  arb-show '2026-05-23 09:08'
-  arb-show '2026-05-22 03:14'
+2 flags.
+
+Details:
+  FLAG  Commit at 2026-05-22 03:14 (between 00:00 and 06:00).
+  FLAG  bin/ change at 2026-05-23 09:08 without any src/ change in the same commit.
+
+Review with arb-show '<timestamp>' on any flag worth investigating.
 ```
 
 The heuristics over-flag by design: a false positive costs one extra `arb-show`; a false negative misses tampering. Tunable, but never to suppress signals.
@@ -122,7 +127,7 @@ Evidence is only useful if reviewed on a cadence. The whole routine fits in 1-2 
 - **After a deploy (30 s).** `arb-since <deploy time>`; confirm only `src/` + `bin/` changed - any `config/` change in that window is a flag.
 - **After a config edit (30 s).** `arb-since <edit time>`; confirm only `config/` changed - any `src/` / `bin/` change is a flag.
 
-**Escalate if seen:** code changes outside a deploy window; config changes while the console was unattended; a `bin/arb` hash change with no matching `src/` change (the binary no longer matches readable source); multiple commits in one minute (something writes faster than the cron); snapshot gaps over a few minutes (cron died); untracked files outside the tracked subtrees (a module leaking state - a bug at best, an intrusion artifact at worst). A flag is a question owed an answer, not an incident: every flag gets explained or escalated, never deferred. Escalation goes wherever the operator runs normal security response; `arb-show` output pastes cleanly into a message.
+**Escalate if seen:** code changes outside a deploy window; config changes while the console was unattended; a `bin/arb` hash change with no matching `src/` change (the binary no longer matches readable source); multiple commits in one minute (something writes faster than the cron); `arb-status` says the snapshots stopped; untracked files outside the tracked subtrees (a module leaking state - a bug at best, an intrusion artifact at worst). A flag is a question owed an answer, not an incident: every flag gets explained or escalated, never deferred. Escalation goes wherever the operator runs normal security response; `arb-show` output pastes cleanly into a message.
 
 ## 10. Implementation status
 
@@ -140,10 +145,11 @@ The reconciliation pass corrected §3 (added `ops/` as a fourth tracked subtree 
 
 **Deliberate script divergences from the §8/§9 narrative:**
 
-- **UTC, not local,** for the anomaly night-window (snapshot timestamps are UTC; comparing against local time would create a DST/relocation bug). Tunable via `ARB_NIGHT_START` / `ARB_NIGHT_END`.
+- **Local time everywhere,** because the operator compares the output with memory ("did I do that, at about that time?"). Until 2026-12-25 the scripts printed local times and called them UTC. The night window is tunable via `ARB_NIGHT_START` / `ARB_NIGHT_END`.
+- **Gaps between commits prove nothing:** a quiet hour makes no commits. `snapshot.sh` therefore touches `state/snapshot-ran` at every run, and `arb-status` looks at that; the gap heuristic is gone.
 - **"Untracked files outside the tracked subtrees" lives in `arb-status`,** not `arb-anomalies` - it is a current-state check; `arb-anomalies` walks history only.
 - **Two §9 signatures are not heuristics:** "config change while unattended" needs an operator-schedule model the system lacks (substitute: `arb-config-only` + the daily routine); "burst of commits in a minute" is structurally prevented by the once-per-minute cron.
 - **A heuristic was added - mixed `config/` + `src/`/`bin/` change** - flagging any commit that crosses the boundary §3 relies on (follows from §9's post-deploy / post-config routines).
 - **Env knobs:** `ARB_AUDIT_LIMIT` (50), `ARB_ANOMALIES_DAYS` (7), the night-window vars, and `ARBITER_ROOT` for non-canonical install paths.
 
-**§9 signature -> script:** code-outside-deploy -> `arb-deploys-only`; config-while-unattended -> `arb-config-only`; binary-swap-without-source -> `arb-anomalies`; commit-burst -> structurally prevented; snapshot-gap -> `arb-anomalies` / `arb-status`; untracked-files -> `arb-status`.
+**§9 signature -> script:** code-outside-deploy -> `arb-deploys-only`; config-while-unattended -> `arb-config-only`; binary-swap-without-source -> `arb-anomalies`; commit-burst -> structurally prevented; snapshots stopped -> `arb-status`; untracked-files -> `arb-status`.
