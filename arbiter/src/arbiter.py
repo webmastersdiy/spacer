@@ -4,15 +4,31 @@ Arbiter entry point.
 Wires the audit log and local state into the privacy gateway and
 starts the network listener. There is no other way to launch the
 arbiter from inside this codebase; this is the single audit-loggable
-boot path. Operator-side commands (registry-add, HITL-approve, etc.)
-arrive in their own files in later beads and reach state directly,
-not through the gateway.
+boot path. Operator-side commands (registry add, the console) reach
+the same files directly, not through the gateway.
+
+It starts only when it can do its work: settings that make no sense, a
+second arbiter on the same state or a clock that is behind end the
+start with one line on stderr and exit status 1.
+
+SIGTERM, SIGINT and SIGHUP (a closed terminal) stop it in order: no new
+request, a payment that is running may finish, then exit. Anything
+harder (SIGKILL, a power cut) is also safe, but a payment that was
+running is then reported as "unknown" (executor.py).
 
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §2.1, §3, §4.1.
 """
+import os
+import signal
+import sqlite3
+import sys
+import threading
+import time
+
 import audit
 import executor
 import gateway
+import network
 import registry
 import state
 # Subsystems with their own SQLite tables are imported here so their
@@ -34,26 +50,108 @@ import results  # noqa: F401  (registers results, result_poll_floor)
 import snapshots  # noqa: F401  (registers read_snapshots, doc 15)
 import timing  # noqa: F401  (registers pending_actions, pending_results)
 
+_MODES = ("onchain", "lightning", "full", "ecash")
 
-def main(host=None, port=None, latency_target=None):
-    """Boot the arbiter. Configure the audit log, the state DB, and
-    the recipient registry YAML path; apply any registered schema
-    fragments (the subsystems imported above register their own);
-    then start the privacy gateway. The call blocks until the
-    gateway is shut down."""
-    audit.configure()
+
+def check_settings():
+    """Return the settings that decide about money. Raise ValueError
+    for one that would only show at the first request or, worse, at the
+    first payment."""
+    for name in ("SPACER_TIMING_MODE", "SPACER_SCALE_MODE"):
+        if os.environ.get(name) != "test":
+            raise ValueError(
+                f"{name} is not set to test. The production mode does not "
+                "exist yet, and without test mode every request is refused"
+            )
+    mode = os.environ.get("SPACER_MODE", "onchain")
+    if mode not in _MODES:
+        raise ValueError(f"SPACER_MODE={mode}: use one of {', '.join(_MODES)}")
+    try:
+        fees = executor.fee_settings()
+    except ValueError as e:
+        raise ValueError(
+            "one of SPACER_MAX_FEE_SATS, SPACER_MAX_LN_FEE_PCT and "
+            f"SPACER_MELT_RESERVE_PCT is not a number: {e}"
+        ) from None
+    return {"network": network.current().name, "mode": mode, **fees}
+
+
+def _check_clock():
+    """Every delay is measured with the clock of this computer. A
+    Raspberry Pi keeps none while it is off: it starts with an old time
+    and learns the right one from the network, maybe after us."""
+    last, now = audit.last_time(), time.time()
+    if last is not None and now < last - 60:
+        def show(t):
+            return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t))
+        raise ValueError(
+            f"the clock says {show(now)}, but the audit log goes on until "
+            f"{show(last)}. Set the clock, then start again"
+        )
+
+
+def _say(message):
+    """One line for the operator, or for systemd's journal. With the
+    terminal closed nobody reads it, and that must not stop us."""
+    try:
+        print(f"arbiter: {message}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def _start(host, port, latency_target):
+    settings = check_settings()
     state.configure()
+    state.claim()
+    audit.configure()
+    _check_clock()
     state.migrate()
     registry.configure()
-    # Start the timing-layer drainer (executor.py) before serving. It
-    # runs in a daemon thread, draining due actions against the backends
-    # and due results into the result registry (doc 05 §4.6, §4.8),
-    # entirely off the single-threaded request path. It is idle until a
-    # write is deferred, so onchain / lightning deployments pay nothing
-    # for it and it stays mint-free / LND-free in those modes.
+    server = gateway.make_server(host, port, latency_target)
+    audit.record("arbiter_start", settings)
+    _say(
+        f"{settings['network']}, mode {settings['mode']}, "
+        f"listening on port {server.server_address[1]}"
+    )
+    return server
+
+
+def main(host=None, port=None, latency_target=None):
+    """Boot the arbiter and serve until a signal arrives. Returns the
+    exit status."""
+    # The files hold addresses, results and eCash. Whatever this process
+    # or a program it starts creates is for this user only.
+    os.umask(0o077)
+    try:
+        server = _start(host, port, latency_target)
+    except (OSError, ValueError, sqlite3.Error) as e:
+        _say(f"not started: {e}")
+        return 1
+
+    def stop(signum, frame):
+        # shutdown() waits until serve_forever() has ended, and that runs
+        # in this very thread.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if signal.getsignal(s) != signal.SIG_IGN:  # nohup ignores SIGHUP
+            signal.signal(s, stop)
+
+    # The timing-layer drainer (executor.py) runs in background threads,
+    # draining due actions against the backends and due results into the
+    # result registry (doc 05 §4.6, §4.8), entirely off the
+    # single-threaded request path. It starts only now: a start that
+    # fails (the port is taken) must not have paid anything.
     executor.start_background_drainer()
-    gateway.serve(host=host, port=port, latency_target=latency_target)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        _say("stopping. If a payment is running, it may finish first")
+        executor.stop_background_drainer()
+        audit.record("gateway_stop", {})
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

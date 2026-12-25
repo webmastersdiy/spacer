@@ -156,6 +156,9 @@ def _run(*args):
             text=True,
             timeout=_timeout_s(),
             check=False,
+            # Ctrl-C in the arbiter's terminal goes to the arbiter only.
+            # It then waits for this program (executor.py).
+            start_new_session=True,
         )
     except subprocess.TimeoutExpired:
         raise LndError(f"lncli timed out after {_timeout_s()}s")
@@ -531,7 +534,6 @@ esac
     os.environ["LNCLI_TLSCERT"] = str(work / "tls.cert")
     os.environ["LNCLI_MACAROON"] = str(work / "admin.macaroon")
     os.environ["LNCLI_RPCSERVER"] = "fake:10009"
-    os.environ["LNCLI_TIMEOUT_S"] = "1.0"
 
     try:
         # Read-only round-trips.
@@ -567,7 +569,7 @@ esac
         pay = payinvoice("lntb1pexampleinvoice", 10)
         assert pay["status"] == "SUCCEEDED", pay
         assert pay["payment_preimage"] == "deadbeef", pay
-        assert "--fee_limit=10 --timeout=1s" in argv_log.read_text()
+        assert "--fee_limit=10 --timeout=30s" in argv_log.read_text()
         assert payinvoice("lntb1pnoroute", 10)["status"] == "FAILED"
         # No status at all: the caller must not take that for a failure.
         try:
@@ -650,6 +652,7 @@ esac
         os.environ["LNCLI_BIN"] = str(fake)
 
         # Timeout: the fake sleeps 5s; the cap is 1s.
+        os.environ["LNCLI_TIMEOUT_S"] = "1"
         raised = False
         try:
             _run("slow")

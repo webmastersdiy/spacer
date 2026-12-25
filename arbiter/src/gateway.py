@@ -1063,7 +1063,14 @@ def _wait_for_the_next_step(arrived, floor_s):
 def make_server(host=None, port=None, latency_target=None):
     """Construct (but do not start) the gateway HTTPServer. Returns the
     server. The caller starts it with serve_forever() and stops it with
-    shutdown(). Used by serve() below and by the smoke test."""
+    shutdown().
+
+    Single-threaded by intent: the audit log and request pipeline
+    serialize naturally on the underlying SQLite WAL and audit Lock,
+    and threading would only buy throughput an arbiter that talks to
+    one petitioner does not need. Single-threading also keeps the
+    timing characteristics of the gateway predictable, which the
+    latency-normalization mitigation depends on."""
     bind_host = host or os.environ.get("ARBITER_HOST", DEFAULT_HOST)
     if bind_host != "localhost" and not ipaddress.ip_address(bind_host).is_loopback:
         raise ValueError(f"ARBITER_HOST={bind_host}: the gateway listens on loopback only")
@@ -1077,14 +1084,11 @@ def make_server(host=None, port=None, latency_target=None):
         raise ValueError(f"ARBITER_LATENCY_S={target_s}: give seconds, more than 0")
     server = _Server((bind_host, bind_port), _Handler)
     # Stash the latency target on the server so _reply() can
-    # reach it. HTTPServer is single-threaded by intent
-    # (see serve()'s docstring).
+    # reach it.
     server.latency_target = target_s
     # Audit-log immediately after a successful bind: the OS socket is
     # listening at this point, even if serve_forever has not yet been
-    # called. Logging here covers both the production boot path (via
-    # serve() below) and the smoke-test path that calls make_server()
-    # directly. If HTTPServer construction raises (e.g., port already
+    # called. If HTTPServer construction raises (e.g., port already
     # in use) no entry is written, so the log only ever shows real
     # gateway starts.
     audit.record("gateway_start", {
@@ -1092,23 +1096,6 @@ def make_server(host=None, port=None, latency_target=None):
         "port": server.server_address[1],
     })
     return server
-
-
-def serve(host=None, port=None, latency_target=None):
-    """Block-and-serve.
-
-    Single-threaded by intent: the audit log and request pipeline
-    serialize naturally on the underlying SQLite WAL and audit Lock,
-    and threading would only buy throughput an arbiter that talks to
-    one petitioner does not need. Single-threading also keeps the
-    timing characteristics of the gateway predictable, which the
-    latency-normalization mitigation depends on.
-    """
-    server = make_server(host, port, latency_target)
-    try:
-        server.serve_forever()
-    finally:
-        audit.record("gateway_stop", {})
 
 
 if __name__ == "__main__":

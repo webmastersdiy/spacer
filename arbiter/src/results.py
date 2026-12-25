@@ -82,9 +82,8 @@ def poll_floor_s():
 # Two tables.
 #
 # results holds the deposited outcome, one row per handle.
-# UNIQUE-by-PRIMARY-KEY enforces that a handle is deposited at most
-# once; the timing layer's pending_results table guarantees exactly-
-# once delivery to here by deleting the pending entry when due.
+# UNIQUE-by-PRIMARY-KEY enforces that a handle has one outcome; the
+# timing layer deletes its pending entry once the deposit is here.
 # consumed flips from 0 to 1 on the first successful poll and never
 # flips back; consumed_at says when, and REDELIVERY_S counts from there.
 #
@@ -143,10 +142,10 @@ def deposit(handle, result, kind="result"):
               triage; not exposed in the petitioner-visible response.
 
     Returns the wall-clock timestamp at which the entry was deposited.
-    Raises DepositError on bad input, duplicate handle, or non-JSON
-    payload. The arbiter is single-process by design (§4.1), so a
-    duplicate-deposit raise indicates a logic bug in the caller, not
-    a race.
+    Depositing the same outcome again is fine: that happens when the
+    arbiter stopped before it could note the first time. A different
+    outcome for a known handle is a logic bug in the caller and raises
+    DepositError, like bad input or a non-JSON payload.
     """
     if not isinstance(handle, str) or not handle:
         raise DepositError("handle must be a non-empty string")
@@ -168,15 +167,18 @@ def deposit(handle, result, kind="result"):
                 (handle, encoded, kind, now),
             )
     except sqlite3.IntegrityError as e:
-        # Duplicate handle. The timing layer should drain each handle
-        # exactly once; a duplicate here means the executor double-
-        # deposited. Audit-log full detail so the operator can
-        # investigate; raise so the bug surfaces immediately.
-        audit.record(
-            "result_deposit_duplicate",
-            {"handle": handle, "kind": kind, "error": str(e)},
-        )
-        raise DepositError(f"duplicate deposit for handle {handle!r}: {e}")
+        with state.connect() as conn:
+            known = conn.execute(
+                "SELECT result_json, kind FROM results WHERE handle = ?", (handle,)
+            ).fetchone()
+        if known != (encoded, kind):
+            # Audit-log full detail so the operator can investigate;
+            # raise so the bug surfaces immediately.
+            audit.record(
+                "result_deposit_duplicate",
+                {"handle": handle, "kind": kind, "error": str(e)},
+            )
+            raise DepositError(f"duplicate deposit for handle {handle!r}: {e}")
     audit.record(
         "result_deposit",
         {"handle": handle, "kind": kind, "created_at": now},
@@ -400,7 +402,8 @@ if __name__ == "__main__":
     assert got == rej_payload, got
     assert kind == "rejection", kind
 
-    # --- Duplicate deposit raises.
+    # --- The same deposit again is fine, a different one raises.
+    deposit(H4, rej_payload, kind="rejection")
     raised = False
     try:
         deposit(H4, {"x": 2}, kind="rejection")

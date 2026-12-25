@@ -191,6 +191,16 @@ def _melt_fee_reserve(amount_sats):
     return max(10, math.ceil(amount_sats * percent / 100))
 
 
+def fee_settings():
+    """The three ceilings, the last two for a payment of 10,000 sats.
+    Raises ValueError for a setting that is not a number."""
+    return {
+        "max_onchain_fee_sats": max_onchain_fee_sats(),
+        "max_lightning_fee_sats_per_10000": max_lightning_fee_sats(10_000),
+        "melt_reserve_sats_per_10000": _melt_fee_reserve(10_000),
+    }
+
+
 # === before the payment ============================================
 
 # Ops that belong to an extension, and the modes that switch it on
@@ -592,8 +602,7 @@ def deliver_due_results(now=None):
             results.deposit(handle, result, kind=kind)
             delivered += 1
         except results.DepositError as e:
-            # It is there already: the power went out between the
-            # deposit and the drop. results.deposit() never overwrites.
+            # Another outcome is there already. It is never overwritten.
             audit.record(
                 "executor_deposit_failed",
                 {"handle": handle, "error": str(e)[:200]},

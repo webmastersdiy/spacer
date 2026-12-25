@@ -15,6 +15,7 @@ the connect() context manager.
 
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §4.4.
 """
+import fcntl
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -29,6 +30,7 @@ DEFAULT_PATH = Path(__file__).resolve().parent.parent / "state" / "state.db"
 _lock = RLock()
 _path = None
 _schemas = []
+_claim = None
 
 
 def configure(path=None):
@@ -37,6 +39,20 @@ def configure(path=None):
     global _path
     _path = Path(path or os.environ.get("STATE_DB_PATH", DEFAULT_PATH))
     _path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def claim():
+    """Make this process the only arbiter on this database, until it
+    ends. Two would run every action twice. Raises OSError when there is
+    one already. The operator's commands may run beside an arbiter: they
+    use the registry, not this database."""
+    global _claim
+    lock_path = _path.with_name(_path.name + ".lock")
+    _claim = open(lock_path, "w")
+    try:
+        fcntl.flock(_claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise OSError(f"another arbiter is running on {_path}") from None
 
 
 def register_schema(sql):
@@ -99,6 +115,7 @@ def path():
 
 if __name__ == "__main__":
     # Smoke test: register a tiny schema, migrate, insert/query, verify.
+    import subprocess
     import sys
     import tempfile
 
@@ -133,5 +150,15 @@ if __name__ == "__main__":
     with connect() as c:
         n = c.execute("SELECT COUNT(*) FROM smoke").fetchone()[0]
     assert n == 2, f"rollback failed: row count is {n}, expected 2"
+
+    # One arbiter at a time, and the next one when it has ended.
+    other = [sys.executable, "-c", "import state; state.configure(); state.claim()"]
+    env = {**os.environ, "STATE_DB_PATH": str(tmp)}
+    here = Path(__file__).parent
+    claim()
+    refused = subprocess.run(other, env=env, cwd=here, capture_output=True, text=True)
+    assert "another arbiter is running" in refused.stderr, refused
+    _claim.close()
+    assert subprocess.run(other, env=env, cwd=here).returncode == 0
     print(f"OK: state framework round-trips at {tmp}")
     sys.exit(0)

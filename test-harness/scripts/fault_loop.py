@@ -243,6 +243,10 @@ class Rig:
         """Start an arbiter process. biggest_file is how many bytes a
         file of its can grow to: a full disk for the one that hits it."""
         def limit():
+            # A shell starts background jobs with Ctrl-C ignored, and the
+            # arbiter would respect that.
+            for s in (signal.SIGINT, signal.SIGHUP):
+                signal.signal(s, signal.SIG_DFL)
             if biggest_file is not None:
                 resource.setrlimit(resource.RLIMIT_FSIZE, (biggest_file, biggest_file))
         with open(self.dir / "arbiter.out", "ab") as log:
@@ -265,6 +269,9 @@ class Rig:
         if self.proc and self.proc.poll() is None:
             os.killpg(self.proc.pid, signal.SIGKILL)
             self.proc.wait()
+        # The node programs run in sessions of their own. Their path has
+        # this rig's throwaway directory in it.
+        subprocess.run(["pkill", "-KILL", "-f", str(self.dir / "bin")])
 
     # --- the petitioner's side -----------------------------------------
 
@@ -802,19 +809,91 @@ def two_balances_of_different_size(rig):
     assert all(len(v) == 1 for v in shown.values()), f"the same balance was shown as {shown}"
 
 
-@case
-def stop_during_a_payment(rig):
-    """An orderly stop lets a running payment finish and records it."""
+def _stopped_during_a_payment(rig, stop):
     r = rig()
     token = r.register(ADDRESS_A)
     r.node(answer_delay_s=4)
     r.start()
     handle = r.send_bitcoin(token)
     r.until(lambda: r.payments(), 30, "the payment to start")
-    r.proc.send_signal(signal.SIGTERM)
-    r.proc.wait(timeout=30)
+    stop(r.proc.pid)
+    assert r.proc.wait(timeout=30) == 0, (r.dir / "arbiter.out").read_text()
     assert r.events("gateway_stop"), "no gateway_stop in the audit log"
     r.node()
+    r.start()
+    assert r.outcome(handle)["status"] == "sent"
+    assert len(r.payments()) == 1
+
+
+@case
+def stop_during_a_payment(rig):
+    """An orderly stop lets a running payment finish and records it."""
+    _stopped_during_a_payment(rig, lambda pid: os.kill(pid, signal.SIGTERM))
+
+
+@case
+def ctrl_c_during_a_payment(rig):
+    """Ctrl-C stops the arbiter in order and does not reach the node program."""
+    _stopped_during_a_payment(rig, lambda pid: os.killpg(pid, signal.SIGINT))
+
+
+@case
+def terminal_closed_during_a_payment(rig):
+    """A closed terminal (a lost ssh session) stops the arbiter in order, too."""
+    _stopped_during_a_payment(rig, lambda pid: os.killpg(pid, signal.SIGHUP))
+
+
+def _does_not_start(r, reason):
+    r.proc = r.launch()
+    assert r.proc.wait(timeout=20) == 1
+    said = (r.dir / "arbiter.out").read_text().splitlines()[-1:]
+    assert said and said[0].startswith("arbiter: not started: ") and reason in said[0], said
+    assert "Traceback" not in (r.dir / "arbiter.out").read_text()
+
+
+@case
+def settings_that_make_no_sense(rig):
+    """A wrong setting stops the start with one line that names it."""
+    r = rig()
+    for name, value in (
+        ("SPACER_NETWORK", "mainet"), ("SPACER_MODE", "eCash"), ("SPACER_TIMING_MODE", ""),
+        ("SPACER_MAX_FEE_SATS", "3,000"), ("ARBITER_HOST", "0.0.0.0"), ("ARBITER_LATENCY_S", "0"),
+    ):
+        before = r.env.get(name)
+        r.env[name] = value
+        _does_not_start(r, name)
+        r.env.pop(name) if before is None else r.env.update({name: before})
+    r.start()
+
+
+@case
+def clock_that_is_behind(rig):
+    """With a clock behind its own audit log the arbiter does not start."""
+    r = rig()
+    r.start()
+    r.power_cut()
+    log = r.dir / "state" / "audit.log"
+    tomorrow = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400))
+    with open(log, "a") as f:
+        f.write(json.dumps({"ts": tomorrow, "event": "x", "payload": {}}) + "\n")
+    _does_not_start(r, "the clock says")
+
+
+@case
+def port_taken_by_something_else(rig):
+    """An arbiter that cannot listen does not pay either."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.power_cut()
+    with socket.socket() as other:
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        other.bind(("127.0.0.1", r.port))
+        other.listen()
+        time.sleep(6)  # by now the action is due
+        _does_not_start(r, "in use")
+    assert not r.payments(), "paid although it did not start"
     r.start()
     assert r.outcome(handle)["status"] == "sent"
     assert len(r.payments()) == 1

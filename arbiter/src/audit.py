@@ -15,6 +15,7 @@ costs one fsync, and the petitioner cannot count them on its clock.
 
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §4.5.
 """
+import calendar
 import json
 import os
 import sys
@@ -28,6 +29,8 @@ from threading import Lock
 # snapshot history. Its own integrity rests on the §4.5 mechanism, not
 # on the snapshot. Resolved relative to install location: src/ -> ../state/.
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / "state" / "audit.log"
+
+_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 _lock = Lock()
 _fd = None
@@ -60,7 +63,7 @@ def record(event, payload=None, sync=True):
     reaches the disk with the next one."""
     line = json.dumps(
         {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "ts": time.strftime(_TIME_FORMAT, time.gmtime()),
             "event": event,
             "payload": payload or {},
         },
@@ -105,6 +108,19 @@ def _append(lines, sync):
             os.fsync(_fd)
 
 
+def last_time():
+    """When the last record was written, in epoch seconds, or None if
+    there is none."""
+    size = os.fstat(_fd).st_size
+    tail = os.pread(_fd, 2 ** 20, max(0, size - 2 ** 20))
+    for line in reversed(tail.splitlines()):
+        try:
+            return calendar.timegm(time.strptime(json.loads(line)["ts"], _TIME_FORMAT))
+        except (ValueError, KeyError, TypeError):
+            continue  # torn, or cut off by the read
+    return None
+
+
 def complain(message):
     """The last resort when the log itself cannot be written: stderr,
     which systemd keeps. It may be gone, too (a closed terminal), and
@@ -146,6 +162,16 @@ if __name__ == "__main__":
         f.write('{"event":"torn","pay')
     record("smoke_test", {"sequence": 3})
     assert json.loads(tmp.read_text().splitlines()[-1])["payload"] == {"sequence": 3}
+
+    # The time of the last record, also when a torn line follows it.
+    with open(tmp, "a") as f:
+        f.write('{"ts":"2001-01-01T00:00:00Z","event":"to')
+    assert abs(last_time() - time.time()) < 5, last_time()
+    configure(tmp.with_suffix(".empty"))
+    assert last_time() is None
+    _path.unlink()
+    configure(tmp)
+    record("smoke_test", {"sequence": 10})
 
     # Collected records arrive together, in order, with one fsync.
     os_fsync, synced = os.fsync, []

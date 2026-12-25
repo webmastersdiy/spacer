@@ -117,6 +117,9 @@ def _run(*args):
             text=True,
             timeout=_timeout_s(),
             check=False,
+            # Ctrl-C in the arbiter's terminal goes to the arbiter only.
+            # It then waits for this program (executor.py).
+            start_new_session=True,
         )
     except subprocess.TimeoutExpired:
         raise BitcoinError(f"bitcoin-cli timed out after {_timeout_s()}s")
@@ -363,7 +366,6 @@ esac
     fake.chmod(0o755)
     os.environ["BITCOIN_CLI_BIN"] = str(fake)
     os.environ["BITCOIN_DATADIR"] = str(work)
-    os.environ["BITCOIN_CLI_TIMEOUT_S"] = "1.0"
 
     try:
         # Read-only round-trip.
@@ -452,6 +454,7 @@ esac
         os.environ["BITCOIN_CLI_BIN"] = str(fake)
 
         # Timeout: the fake sleeps 5s; the cap is 1s.
+        os.environ["BITCOIN_CLI_TIMEOUT_S"] = "1"
         raised = False
         try:
             _run("slow")

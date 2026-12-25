@@ -175,6 +175,9 @@ def _run(*args):
             text=True,
             timeout=_timeout_s(),
             check=False,
+            # Ctrl-C in the arbiter's terminal goes to the arbiter only.
+            # It then waits for this program (executor.py).
+            start_new_session=True,
             env=env,
         )
     except subprocess.TimeoutExpired:
@@ -508,7 +511,6 @@ esac
     os.environ["CASHU_BIN"] = str(fake)
     os.environ["CASHU_MINT_URL"] = "https://mint.example.test"
     os.environ["CASHU_DIR"] = str(work / "wallet")
-    os.environ["CASHU_TIMEOUT_S"] = "1.0"
 
     tmp_audit = work / "audit.log"
     tmp_state = work / "state.db"
@@ -570,6 +572,7 @@ esac
         assert raised, "non-zero exit must raise"
 
         # Timeout: the fake sleeps 5s; the cap is 1s.
+        os.environ["CASHU_TIMEOUT_S"] = "1"
         raised = False
         try:
             _run("slow")
