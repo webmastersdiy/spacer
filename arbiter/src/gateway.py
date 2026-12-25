@@ -1211,6 +1211,7 @@ if __name__ == "__main__":
         # result delivery" property (doc 05 §4.7, §4.8).
         for _h, _res, _kind in timing.due_results(now=time.time() + 60.0):
             results.deposit(_h, _res, kind=_kind)
+            timing.drop_result(_h)
         body = json.dumps(
             {"op": "poll", "handle": denom_ack["handle"]}
         ).encode("utf-8")

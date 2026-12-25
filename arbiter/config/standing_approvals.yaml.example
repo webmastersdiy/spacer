@@ -25,12 +25,13 @@
 #                         eCash ops, the literal 'mint' (their
 #                         destination is structurally the pinned
 #                         mint, doc 07 §3)
-#     max_amount_sats:    optional inclusive upper bound (sats);
-#                         absence = any amount; for Lightning,
-#                         amount_msats is rounded up to sats before
-#                         this bound is checked; omit on
-#                         defund_ecash rules (defund carries no
-#                         gate-time amount, and an unknown amount
+#     max_amount_sats:    inclusive upper bound (sats) for one call,
+#                         a plain number: 50000, not 50,000. Write
+#                         'any' if you really mean no limit. For
+#                         Lightning, amount_msats is rounded up to
+#                         sats before this bound is checked. Omit it
+#                         on defund_ecash rules only (defund carries
+#                         no gate-time amount, and an unknown amount
 #                         fails any bounded rule). Note fund_ecash
 #                         is ALSO capped by ecash_allowance_sats
 #                         (config/ecash.yaml), checked before this
@@ -39,6 +40,10 @@
 #     rationale:          optional free-text note for your own
 #                         future self - what you approved, when,
 #                         and why
+#
+# A rule with a typo approves nothing. If a line is out of place
+# (indentation, a key given twice), the whole file approves nothing.
+# The audit log says which rule and why.
 #
 # Discipline:
 #   - Keep the file short. Long config = small surface of real human
@@ -88,8 +93,8 @@ approvals: []
 #     rationale: Sub-1k-sat test payments to any registered dest
 #
 # eCash float maintenance (ecash mode only; doc 07 §3, §8). The fund
-# rule's bound rides under the allowance; the defund rule is
-# deliberately unbounded - defund only shrinks the float:
+# rule's bound rides under the allowance; the defund rule has no bound
+# - defund only shrinks the float:
 #
 # approvals:
 #   - op: fund_ecash

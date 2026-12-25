@@ -19,14 +19,14 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 
 # Default lives under arbiter/state/ (gitignored per 06-- §3) so the
 # continuous git snapshot does not churn on every SQLite WAL tick.
 # Resolved relative to this module's install location: src/ -> ../state/.
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / "state" / "state.db"
 
-_lock = Lock()
+_lock = RLock()
 _path = None
 _schemas = []
 
@@ -52,32 +52,43 @@ def migrate():
     idempotent fragments produce no change on re-application."""
     if _path is None:
         configure()
-    conn = sqlite3.connect(_path, isolation_level=None)  # autocommit
-    try:
-        conn.execute("PRAGMA journal_mode = WAL")
-        for sql in _schemas:
-            conn.executescript(sql)
-    finally:
-        conn.close()
+    with _lock:
+        conn = sqlite3.connect(_path, isolation_level=None)  # autocommit
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            for sql in _schemas:
+                conn.executescript(sql)
+        finally:
+            conn.close()
 
 
 @contextmanager
 def connect():
     """Yield a sqlite3 connection. Commits on successful exit, rolls
-    back on exception, closes either way. SQLite (WAL mode) serializes
-    writes itself; in-process callers do not need an extra lock."""
+    back on exception, closes either way.
+
+    One connection at a time in this process. SQLite could sort that out
+    itself, but before version 3.51.3 (Debian 13 has 3.46.1) two WAL
+    connections that write or clean up at the same instant can, rarely,
+    damage the database.
+
+    synchronous = FULL: a commit returns only when it is on disk. In
+    WAL mode some builds of SQLite default to less, and then a power
+    cut can take back the record that a payment was started."""
     if _path is None:
         configure()
-    conn = sqlite3.connect(_path)
-    conn.execute("PRAGMA foreign_keys = ON")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    with _lock:
+        conn = sqlite3.connect(_path, timeout=30)
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def path():

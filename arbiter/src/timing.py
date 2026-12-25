@@ -28,9 +28,15 @@ Mode selection (SPACER_TIMING_MODE):
   timing, and an environment that has not opted out of production
   cannot run at all until sp-77lxs.3 lands.
 
-The arbiter is single-process and single-threaded by design (§4.1,
-gateway.serve()), so the database operations here run without
-contention and need no explicit locking.
+Nothing here is lost or done twice when the power goes out. An action
+stays in its table until its result is queued, and start_action() is
+on disk before the payment begins. So after a power cut every action is
+either untouched, and runs later, or marked as started, and never runs
+again. A result stays in its table until it was delivered.
+
+Several threads use these tables (the request path enqueues, the
+executor's threads drain). Every function is one SQLite transaction,
+so they need no locks of their own.
 
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §4.6, §4.7,
 §10.
@@ -41,6 +47,10 @@ import random
 import time
 
 import state
+
+# Delays come from random.SystemRandom: the petitioner sees when things
+# arrive, and Python's default generator can be computed in advance by
+# someone who has seen enough of its output.
 
 # Test-mode window bounds (§10).
 _TEST_ACTION_MIN_S = 5.0
@@ -64,12 +74,13 @@ _TEST_REJECTION_MAX_S = 5.0
 _TEST_MINT_GAP_MIN_S = 0.5
 _TEST_MINT_GAP_MAX_S = 2.0
 
-# Two tables. pending_actions holds calls awaiting execution against
-# bitcoind/LND; pending_results holds outcomes awaiting delivery to the
-# petitioner via the result registry. Both keyed by the opaque handle
-# returned at submission time (§3). ready_at is wall-clock epoch
-# seconds; the arbiter is a controlled host so we trust the system
-# clock at this scale of delay.
+# Three tables, all keyed by the opaque handle returned at submission
+# time (§3). pending_actions holds calls awaiting execution against
+# bitcoind/LND; started_actions marks those whose payment has begun;
+# pending_results holds outcomes awaiting delivery to the petitioner via
+# the result registry. ready_at is wall-clock epoch seconds; the arbiter
+# is a controlled host so we trust the system clock at this scale of
+# delay.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_actions (
     handle      TEXT PRIMARY KEY,
@@ -80,6 +91,11 @@ CREATE TABLE IF NOT EXISTS pending_actions (
 );
 CREATE INDEX IF NOT EXISTS idx_pending_actions_ready_at
     ON pending_actions(ready_at);
+
+CREATE TABLE IF NOT EXISTS started_actions (
+    handle     TEXT PRIMARY KEY,
+    started_at REAL NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS pending_results (
     handle      TEXT PRIMARY KEY,
@@ -104,7 +120,7 @@ def _mode():
 def _action_window_s():
     """Pick a randomized action delay in seconds for the active mode."""
     if _mode() == "test":
-        return random.uniform(_TEST_ACTION_MIN_S, _TEST_ACTION_MAX_S)
+        return random.SystemRandom().uniform(_TEST_ACTION_MIN_S, _TEST_ACTION_MAX_S)
     raise NotImplementedError(
         "production action-delay window is blocked on sp-77lxs.3 "
         "(dynamic window calculation); set SPACER_TIMING_MODE=test "
@@ -124,9 +140,9 @@ def _result_window_s(kind):
             "to use the test-mode 5-15s window for iteration"
         )
     if kind == "result":
-        return random.uniform(_TEST_RESULT_MIN_S, _TEST_RESULT_MAX_S)
+        return random.SystemRandom().uniform(_TEST_RESULT_MIN_S, _TEST_RESULT_MAX_S)
     if kind == "rejection":
-        return random.uniform(_TEST_REJECTION_MIN_S, _TEST_REJECTION_MAX_S)
+        return random.SystemRandom().uniform(_TEST_REJECTION_MIN_S, _TEST_REJECTION_MAX_S)
     raise ValueError(f"unknown kind {kind!r}; expected 'result' or 'rejection'")
 
 
@@ -140,7 +156,7 @@ def mint_gap_s():
     exactly like the action/result windows - the safe failure mode
     carries over to every rail (doc 07 §7)."""
     if _mode() == "test":
-        return random.uniform(_TEST_MINT_GAP_MIN_S, _TEST_MINT_GAP_MAX_S)
+        return random.SystemRandom().uniform(_TEST_MINT_GAP_MIN_S, _TEST_MINT_GAP_MAX_S)
     raise NotImplementedError(
         "production mint-boundary gap is blocked on the mint-activity "
         "source question (design doc 07 §10.1); set "
@@ -153,8 +169,7 @@ def enqueue_action(handle, op, params):
     """Defer a state-changing action by the action-delay window.
 
     Records the call in pending_actions and returns the wall-clock
-    epoch timestamp at which the executor should run it. The executor
-    (lands with sp-77lxs.10/11) consumes due entries via due_actions().
+    epoch timestamp at which the executor should run it.
     """
     delay_s = _action_window_s()
     now = time.time()
@@ -180,77 +195,108 @@ def enqueue_result(handle, result, kind="result"):
 
     Records the outcome in pending_results and returns the wall-clock
     epoch timestamp at which it becomes deliverable. The executor's
-    result drainer (executor.deliver_due_results) consumes due entries
-    via due_results() and deposits them into the result registry so the
-    petitioner's poll picks them up. The gateway enqueues a
-    kind="rejection" here for every deferred gate refusal
-    (gateway._defer_rejection_and_ack); the executor enqueues
-    kind="result" for a drained action's outcome.
+    result drainer (executor.deliver_due_results) moves due entries into
+    the result registry so the petitioner's poll picks them up. The
+    gateway enqueues a kind="rejection" here for every deferred gate
+    refusal (gateway._defer_rejection_and_ack); the outcome of an action
+    comes through finish_action() instead.
     """
-    delay_s = _result_window_s(kind)
-    now = time.time()
-    ready_at = now + delay_s
     with state.connect() as conn:
-        conn.execute(
-            "INSERT INTO pending_results "
-            "(handle, result_json, kind, ready_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                handle,
-                json.dumps(result, separators=(",", ":"), sort_keys=True),
-                kind,
-                ready_at,
-                now,
-            ),
-        )
+        return _insert_result(conn, handle, result, kind)
+
+
+def _insert_result(conn, handle, result, kind):
+    now = time.time()
+    ready_at = now + _result_window_s(kind)
+    conn.execute(
+        "INSERT INTO pending_results "
+        "(handle, result_json, kind, ready_at, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (
+            handle,
+            json.dumps(result, separators=(",", ":"), sort_keys=True),
+            kind,
+            ready_at,
+            now,
+        ),
+    )
     return ready_at
 
 
 def due_actions(now=None):
-    """Pop and return every pending action whose ready_at has elapsed.
-
-    Returns a list of (handle, op, params) tuples in ready_at order,
-    oldest first. Rows are deleted in the same connection scope so a
-    row is only ever returned once.
-    """
+    """Every action whose delay is over and whose payment has not
+    begun, as (handle, op, params), oldest first. The rows stay until
+    finish_action()."""
     cutoff = time.time() if now is None else now
-    out = []
     with state.connect() as conn:
         rows = conn.execute(
             "SELECT handle, op, params_json FROM pending_actions "
-            "WHERE ready_at <= ? ORDER BY ready_at ASC",
+            "WHERE ready_at <= ? "
+            "AND handle NOT IN (SELECT handle FROM started_actions) "
+            "ORDER BY ready_at ASC",
             (cutoff,),
         ).fetchall()
-        for handle, op, params_json in rows:
-            out.append((handle, op, json.loads(params_json)))
-        if rows:
-            conn.execute(
-                "DELETE FROM pending_actions WHERE ready_at <= ?", (cutoff,)
-            )
-    return out
+    return [(handle, op, json.loads(params)) for handle, op, params in rows]
+
+
+def postpone_action(handle):
+    """Give a due action a fresh random delay. Returns its new ready_at."""
+    ready_at = time.time() + _action_window_s()
+    with state.connect() as conn:
+        conn.execute(
+            "UPDATE pending_actions SET ready_at = ? WHERE handle = ?",
+            (ready_at, handle),
+        )
+    return ready_at
+
+
+def start_action(handle):
+    """Write down that the payment for this action begins now. Once this
+    returns, the action is never handed out again, whatever happens."""
+    with state.connect() as conn:
+        conn.execute(
+            "INSERT INTO started_actions (handle, started_at) VALUES (?, ?)",
+            (handle, time.time()),
+        )
+
+
+def started_actions():
+    """(handle, op) of every action whose payment has begun and whose
+    outcome is not queued yet. Right after a boot these are the payments
+    that the last run left unfinished."""
+    with state.connect() as conn:
+        return conn.execute(
+            "SELECT handle, op FROM started_actions JOIN pending_actions "
+            "USING (handle) ORDER BY started_at"
+        ).fetchall()
+
+
+def finish_action(handle, result):
+    """Queue the outcome of an action and forget the action. One
+    transaction: a power cut leaves both done, or neither."""
+    with state.connect() as conn:
+        _insert_result(conn, handle, result, "result")
+        conn.execute("DELETE FROM pending_actions WHERE handle = ?", (handle,))
+        conn.execute("DELETE FROM started_actions WHERE handle = ?", (handle,))
 
 
 def due_results(now=None):
-    """Pop and return every pending result whose ready_at has elapsed.
-
-    Returns a list of (handle, result, kind) tuples in ready_at order,
-    oldest first. Rows are deleted in the same connection scope.
-    """
+    """Every result whose delay is over, as (handle, result, kind),
+    oldest first. The rows stay until drop_result()."""
     cutoff = time.time() if now is None else now
-    out = []
     with state.connect() as conn:
         rows = conn.execute(
             "SELECT handle, result_json, kind FROM pending_results "
             "WHERE ready_at <= ? ORDER BY ready_at ASC",
             (cutoff,),
         ).fetchall()
-        for handle, result_json, kind in rows:
-            out.append((handle, json.loads(result_json), kind))
-        if rows:
-            conn.execute(
-                "DELETE FROM pending_results WHERE ready_at <= ?", (cutoff,)
-            )
-    return out
+    return [(handle, json.loads(result), kind) for handle, result, kind in rows]
+
+
+def drop_result(handle):
+    """Forget a result that was delivered."""
+    with state.connect() as conn:
+        conn.execute("DELETE FROM pending_results WHERE handle = ?", (handle,))
 
 
 def pending_action(handle):
@@ -337,20 +383,38 @@ if __name__ == "__main__":
     pr = pending_result(h_action)
     assert pr is not None and pr[1] == {"txid": "deadbeef"} and pr[2] == "result"
 
-    # Drain with a future cutoff; verify deletion and ordering.
+    # Results stay until they are dropped.
     far = time.time() + 60.0
-    drained_a = due_actions(now=far)
-    assert len(drained_a) == 1 and drained_a[0][0] == h_action, drained_a
-    drained_r = due_results(now=far)
-    assert len(drained_r) == 2, drained_r
-    assert {d[0] for d in drained_r} == {h_action, h_reject}, drained_r
-    assert pending_action(h_action) is None, "action must be drained"
-    assert pending_result(h_action) is None, "result must be drained"
-    assert pending_result(h_reject) is None, "rejection must be drained"
-
-    # Re-draining is a no-op (no rows left).
-    assert due_actions(now=far) == []
+    assert {d[0] for d in due_results(now=far)} == {h_action, h_reject}
+    drop_result(h_reject)
+    assert [d[0] for d in due_results(now=far)] == [h_action]
+    drop_result(h_action)
     assert due_results(now=far) == []
+
+    # An action stays, too. Once started it is never due again, but it
+    # is remembered as unfinished; finishing it queues the outcome.
+    assert due_actions(now=far) == [(h_action, "send", {"to": "tok_X", "amount": 1000})]
+    assert postpone_action(h_action) > time.time()
+    assert due_actions() == []
+    assert started_actions() == []
+    start_action(h_action)
+    assert due_actions(now=far) == []
+    assert started_actions() == [(h_action, "send")]
+    finish_action(h_action, {"status": "failed"})
+    assert started_actions() == []
+    assert pending_action(h_action) is None
+    assert pending_result(h_action)[1:] == ({"status": "failed"}, "result")
+
+    # An outcome that cannot be queued leaves the action where it was.
+    enqueue_action("h_whole", "send", {})
+    start_action("h_whole")
+    enqueue_result("h_whole", {})
+    try:
+        finish_action("h_whole", {})
+        raise AssertionError("a second result for one handle must raise")
+    except state.sqlite3.IntegrityError:
+        pass
+    assert started_actions() == [("h_whole", "send")]
 
     # Bad kind on enqueue_result must raise.
     raised = False

@@ -1,0 +1,925 @@
+#!/usr/bin/env python3
+"""
+Fault loop: what happens to the money, and to the answers, on a bad day.
+
+exit_loop_runner.py proves every petcli command on a good day. This
+runner proves the bad ones: the power goes out in the middle of a
+payment, a node answers too late, the same request arrives twice, a
+connection stalls half-way, a config file has a typo.
+
+Every case starts a REAL arbiter process in its own throwaway
+directory. Its bitcoin-cli / lncli / cashu are stand-ins written by
+this file: each one appends a line to payments.log the moment it "pays"
+- before it answers, the way a real node may have paid although nobody
+heard the answer. A case breaks something, waits, and reads the lines:
+who was paid, how many sats, and how often.
+Nothing here can reach a real node, mint or wallet: the arbiter process
+gets a clean environment, and HOME points into the throwaway directory.
+
+Runs unchanged on macOS and on a Raspberry Pi (stdlib only), so the
+same cases can be repeated on the real storage. Many cases run at the
+same time; the whole loop takes about two minutes, most of it the
+5-15 s test-mode delays.
+
+  fault_loop.py              run every case
+  fault_loop.py NAME ...     run only these
+  fault_loop.py --list       print the case names
+  fault_loop.py --repo DIR   test another checkout (e.g. an older one)
+  fault_loop.py --keep       keep the throwaway directories
+"""
+import argparse
+import http.client
+import json
+import os
+import resource
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+
+# BIP-173's test addresses: valid checksums, owned by nobody.
+ADDRESS_A = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+ADDRESS_B = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"
+
+# The stand-in node programs. All three share one file: the name it is
+# called by decides what it plays. Its behaviour is read from
+# <dir>/node.json on every call, so a case can change it while the
+# arbiter runs.
+_FAKE = r'''#!{python}
+import json, os, sys, time
+from pathlib import Path
+here = Path({here!r})
+me = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with open(here / "calls.log", "a") as f:
+    f.write(json.dumps([me] + args) + "\n")
+conf = json.loads((here / "node.json").read_text())
+words = [a for a in args if not a.startswith("-")]
+if conf.get("down"):
+    sys.stderr.write("error: could not connect to the server\n"); sys.exit(1)
+
+def pay(what, sats, to):
+    with open(here / "payments.log", "a") as f:
+        f.write(json.dumps({{"what": what, "sats": sats, "to": to}}) + "\n")
+        f.flush(); os.fsync(f.fileno())
+    time.sleep(conf.get("answer_delay_s", 0))
+    if conf.get("fail_after_paying"):
+        sys.stderr.write("rpc error: code = Unavailable desc = transport is closing\n"); sys.exit(1)
+
+def opt(name, default=None):
+    for i, a in enumerate(args):
+        if a.startswith(name + "="): return a.split("=", 1)[1]
+        if a == name and i + 1 < len(args): return args[i + 1]
+    return default
+
+def invoice_msat(bolt11):
+    hrp = bolt11[:bolt11.rfind("1")]
+    if not hrp.startswith("lntbs"):
+        sys.exit("[lncli] invoice not for current active network 'signet'")
+    per_unit = {{"m": 10 ** 8, "u": 10 ** 5, "n": 10 ** 2}}
+    return int(hrp[5:-1]) * per_unit[hrp[-1]]
+
+def btc(sats):
+    return "%d.%08d" % divmod(sats, 10 ** 8)
+
+if me == "bitcoin-cli":
+    named = dict(a.split("=", 1) for a in words[1:] if "=" in a)
+    if words[0] == "getblockchaininfo":
+        print(json.dumps({{"chain": conf.get("chain", "signet"), "blocks": 100, "headers": 100,
+                          "initialblockdownload": conf.get("syncing", False)}}))
+    elif words[0] == "getbalance":
+        print(btc(conf.get("wallet_sats", 50000)))
+    elif words[0] == "estimatesmartfee":
+        print('{{"feerate": 0.00002000, "blocks": 6}}')
+    elif words[0] == "walletcreatefundedpsbt":
+        print('{{"psbt": "cHNidP8", "changepos": 0, "fee": ' + btc(conf.get("fee_sat", 200)) + '}}')
+    elif words[0] == "sendtoaddress":
+        to = named.get("address") or words[1]
+        amount = named.get("amount") or words[2]
+        pay("onchain", round(float(amount) * 10 ** 8), to); print("ab" * 32)
+    else:
+        sys.exit("fake bitcoin-cli: unknown " + words[0])
+elif me == "lncli":
+    if words[0] == "getinfo":
+        chain = conf.get("chain", "signet")
+        print(json.dumps({{"synced_to_chain": not conf.get("syncing", False), "num_active_channels": 1,
+                          "chains": [{{"chain": "bitcoin", "network": {{"main": "mainnet"}}.get(chain, chain)}}]}}))
+    elif words[0] == "walletbalance":
+        print(json.dumps({{"total_balance": str(conf.get("wallet_sats", 50000))}}))
+    elif words[0] == "channelbalance":
+        print(json.dumps({{"local_balance": {{"sat": str(conf.get("channel_sats", 50000))}}, "remote_balance": {{"sat": "50000"}}}}))
+    elif words[0] == "estimatefee":
+        print(json.dumps({{"fee_sat": str(conf.get("fee_sat", 200)), "sat_per_vbyte": str(conf.get("sat_per_vbyte", 2))}}))
+    elif words[0] == "sendcoins":
+        pay("onchain", int(opt("--amt")), opt("--addr")); print(json.dumps({{"txid": "cd" * 32}}))
+    elif words[0] == "decodepayreq":
+        print(json.dumps({{"num_msat": str(invoice_msat(opt("--pay_req"))), "timestamp": str(int(time.time())),
+                          "expiry": "3600", "payment_hash": "ef" * 32}}))
+    elif words[0] == "payinvoice":
+        if conf.get("no_route"):
+            print('{{"status": "FAILED", "failure_reason": "FAILURE_REASON_NO_ROUTE"}}'); sys.exit(1)
+        pay("lightning", invoice_msat(opt("--pay_req")) // 1000, opt("--pay_req"))
+        print(json.dumps({{"status": "SUCCEEDED", "payment_hash": "ef" * 32, "fee_msat": "1000"}}))
+    elif words[0] == "addinvoice":
+        ours = "lntbs" + str(int(opt("--amt")) * 10) + "n1ptoournode"
+        print(json.dumps({{"payment_request": ours, "r_hash": ours.encode().hex()}}))
+    elif words[0] == "lookupinvoice":
+        ours = bytes.fromhex(words[1]).decode()
+        try:
+            paid = [p for p in map(json.loads, open(here / "payments.log")) if p["to"] == ours]
+        except FileNotFoundError:
+            paid = []
+        print(json.dumps({{"state": "SETTLED" if paid else "OPEN", "amt_paid_sat": str(sum(p["sats"] for p in paid))}}))
+    else:
+        sys.exit("fake lncli: unknown " + words[0])
+elif me == "cashu":
+    if words[0] == "invoice" and "--id" not in args:
+        print("Invoice: lntbs" + str(int(words[1]) * 10) + "n1pfakemintquote\n\ncashu invoice " + words[1] + " --id QUOTE" + str(time.time_ns()))
+    elif words[0] == "invoice":
+        if conf.get("mint_refuses"):
+            sys.stderr.write("Mint Error: quote not paid\n"); sys.exit(1)
+        time.sleep(conf.get("mint_delay_s", 0)); print("Tokens minted.")
+    elif words[0] == "send":
+        print("cashuBfaketokenfromthestandinmintworth_" + words[-1])
+    elif words[0] == "balance":
+        print("Balance: 0 sat")
+    elif words[0] == "decode":
+        print(json.dumps({{"m": "https://mint.example.test", "u": "sat", "t": [{{"i": "00", "p": [{{"a": int(words[1].split("_")[-1])}}]}}]}}))
+    elif words[0] == "receive":
+        print("Received tokens.")
+    elif words[0] == "pay":
+        if not conf.get("mint_lies"):
+            pay("melt", invoice_msat(words[-1]) // 1000, words[-1])
+        print("Invoice paid. (Preimage: 00) (fee 1 sat)")
+    else:
+        sys.exit("fake cashu: unknown " + words[0])
+'''
+
+
+class Rig:
+    """One throwaway arbiter with its stand-in node, files and port."""
+
+    def __init__(self, mode="onchain", **env):
+        self.dir = Path(tempfile.mkdtemp(prefix="spacer-fault-"))
+        for sub in ("bin", "config", "state", "home"):
+            (self.dir / sub).mkdir()
+        for name in ("bitcoin-cli", "lncli", "cashu"):
+            fake = self.dir / "bin" / name
+            fake.write_text(_FAKE.format(python=sys.executable, here=str(self.dir)))
+            fake.chmod(0o755)
+        self.node()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        cfg = self.dir / "config"
+        # Start from a clean environment on purpose: no variable of the
+        # caller's shell may point the arbiter at a real node or wallet.
+        self.env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.dir / "home"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "ARBITER_PORT": str(self.port),
+            "AUDIT_LOG_PATH": str(self.dir / "state" / "audit.log"),
+            "STATE_DB_PATH": str(self.dir / "state" / "state.db"),
+            "DESTINATIONS_PATH": str(cfg / "destinations.yaml"),
+            "SPACER_STANDING_APPROVALS_PATH": str(cfg / "standing_approvals.yaml"),
+            "SPACER_ECASH_ALLOWANCE_PATH": str(cfg / "ecash.yaml"),
+            "SPACER_DENOMINATIONS": "1000,2000,5000",
+            "SPACER_MODE": mode,
+            "SPACER_NETWORK": "signet",
+            "SPACER_TIMING_MODE": "test",
+            "SPACER_SCALE_MODE": "test",
+            "SPACER_DRAIN_TICK_S": "0.2",
+            "BITCOIN_CLI_BIN": str(self.dir / "bin" / "bitcoin-cli"),
+            "BITCOIN_DATADIR": str(self.dir),
+            "LNCLI_BIN": str(self.dir / "bin" / "lncli"),
+            "CASHU_BIN": str(self.dir / "bin" / "cashu"),
+            "CASHU_MINT_URL": "https://mint.example.test",
+            "CASHU_DIR": str(self.dir / "home" / "cashu"),
+            "PETCLI_TEST_TIMING": "1",
+        }
+        self.env.update({k: str(v) for k, v in env.items()})
+        self.approve("any")
+        self.proc = None
+
+    # --- the operator's side -------------------------------------------
+
+    def node(self, **conf):
+        """Set how the stand-in node behaves from now on."""
+        tmp = self.dir / "node.tmp"
+        tmp.write_text(json.dumps(conf))
+        tmp.replace(self.dir / "node.json")
+
+    def approve(self, destination, text=None):
+        """Write standing approvals for every write op."""
+        rules = text or "approvals:\n" + "".join(
+            f"  - op: {op}\n    destination: {destination}\n    max_amount_sats: 5000\n"
+            for op in ("manage_bitcoin", "manage_lightning", "fund_ecash")
+        ) + f"  - op: defund_ecash\n    destination: {destination}\n"
+        (self.dir / "config" / "standing_approvals.yaml").write_text(rules)
+
+    def allowance(self, sats):
+        (self.dir / "config" / "ecash.yaml").write_text(f"ecash_allowance_sats: {sats}\n")
+
+    def register(self, real):
+        """arbiter/bin/registry add: returns the one-time token."""
+        out = subprocess.run(
+            [sys.executable, str(REPO / "arbiter/src/registry_cli.py"), "add", real],
+            env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        assert out.returncode == 0, out.stderr or out.stdout
+        return dict(part.split("=", 1) for part in out.stdout.split())["token"]
+
+    def launch(self, biggest_file=None):
+        """Start an arbiter process. biggest_file is how many bytes a
+        file of its can grow to: a full disk for the one that hits it."""
+        def limit():
+            if biggest_file is not None:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (biggest_file, biggest_file))
+        with open(self.dir / "arbiter.out", "ab") as log:
+            return subprocess.Popen(
+                [sys.executable, str(REPO / "arbiter/src/arbiter.py")],
+                env=self.env, stdout=log, stderr=log, start_new_session=True, preexec_fn=limit,
+            )
+
+    def start(self, **kw):
+        self.proc = self.launch(**kw)
+        self.until(self._listening, 20, "the arbiter to listen")
+
+    def _listening(self):
+        with socket.socket() as s:
+            s.settimeout(1)
+            return s.connect_ex(("127.0.0.1", self.port)) == 0
+
+    def power_cut(self):
+        """Kill the arbiter and everything it started, without warning."""
+        if self.proc and self.proc.poll() is None:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+            self.proc.wait()
+
+    # --- the petitioner's side -----------------------------------------
+
+    def ask(self, timeout=20, **request):
+        """Send one request the way petcli does; return the JSON reply."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request("POST", "/", json.dumps(request), {"Content-Type": "application/json"})
+            return json.loads(conn.getresponse().read())
+        finally:
+            conn.close()
+
+    def send_bitcoin(self, token, sats=1000):
+        reply = self.ask(op="manage_bitcoin", recipient_token=token, amount_sats=sats)
+        assert reply.get("status") == "received", reply
+        return reply["handle"]
+
+    def outcome(self, handle, seconds=45):
+        """Wait until the arbiter has put an outcome in the result
+        registry (seen in the audit log), then poll once for it."""
+        self.until(
+            lambda: any(e["event"] == "result_deposit" and e["payload"].get("handle") == handle
+                        for e in self.events()),
+            seconds, f"an outcome for {handle}",
+        )
+        reply = self.ask(op="poll", handle=handle)
+        assert reply.get("status") == "result", reply
+        return reply["result"]
+
+    # --- what really happened ------------------------------------------
+
+    def _lines(self, path):
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            return []
+        found = []
+        for line in text.splitlines():
+            try:
+                found.append(json.loads(line))
+            except ValueError:
+                pass  # half a line, from a power cut or a full disk
+        return found
+
+    def payments(self, to=None):
+        paid = self._lines(self.dir / "payments.log")
+        return [p for p in paid if to is None or p["to"] == to]
+
+    def calls(self, program, word):
+        return [c for c in self._lines(self.dir / "calls.log") if c[0] == program and word in c]
+
+    def events(self, name=None):
+        found = self._lines(self.dir / "state" / "audit.log")
+        return [e for e in found if name is None or e["event"] == name]
+
+    def until(self, test, seconds, what):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if test():
+                return
+            time.sleep(0.1)
+        raise AssertionError(f"waited {seconds}s for {what}")
+
+    def close(self, keep):
+        self.power_cut()
+        if keep:
+            print(f"      kept: {self.dir}")
+        else:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+
+# === the cases ========================================================
+#
+# One function per case. It gets a function that builds a Rig (all of
+# them are cleaned up afterwards) and raises if the arbiter misbehaves.
+# The first line of the docstring is what must hold.
+
+CASES = {}
+
+
+def case(fn):
+    CASES[fn.__name__.replace("_", "-")] = fn
+    return fn
+
+
+@case
+def good_day_with_bitcoind(rig):
+    """An approved payment is made once, to that address, with that amount."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    assert r.outcome(r.send_bitcoin(token, 2000)) == {"status": "sent", "amount_sats": 2000}
+    assert r.payments() == [{"what": "onchain", "sats": 2000, "to": ADDRESS_A}], r.payments()
+
+
+@case
+def good_day_with_lnd(rig):
+    """The same through LND: one on-chain payment, one Lightning payment."""
+    r = rig(mode="lightning")
+    address, invoice = r.register(ADDRESS_B), _invoice("lntbs10u")  # 1,000 sats
+    invoice_token = r.register(invoice)
+    r.start()
+    onchain = r.send_bitcoin(address, 5000)
+    lightning = r.ask(op="manage_lightning", recipient_token=invoice_token, amount_msats=1_000_000)
+    assert r.outcome(onchain) == {"status": "sent", "amount_sats": 5000}
+    assert r.outcome(lightning["handle"]) == {"status": "sent", "amount_sats": 1000}
+    paid = sorted((p["what"], p["sats"], p["to"]) for p in r.payments())
+    assert paid == [("lightning", 1000, invoice), ("onchain", 5000, ADDRESS_B)], paid
+
+
+@case
+def good_day_with_ecash(rig):
+    """eCash comes, goes back, and only then is the allowance free again."""
+    r = rig(mode="ecash")
+    r.allowance(5000)
+    r.start()
+    funded = r.outcome(r.ask(op="fund_ecash", amount_sats=5000)["handle"])
+    assert (funded["status"], funded["amount_sats"]) == ("funded", 5000), funded
+    assert r.outcome(r.ask(op="fund_ecash", amount_sats=1000)["handle"])["status"] == "failed"
+    back = r.outcome(r.ask(op="defund_ecash", token=funded["token"])["handle"])
+    assert back == {"status": "defunded", "amount_sats": 5000}, back
+    assert r.outcome(r.ask(op="fund_ecash", amount_sats=1000)["handle"])["status"] == "funded"
+    paid = [(p["what"], p["sats"]) for p in r.payments()]
+    assert paid == [("lightning", 5000), ("melt", 4850), ("lightning", 1000)], paid
+
+
+@case
+def same_token_twice(rig):
+    """A one-time destination pays once, however often it is submitted."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    handles = [r.send_bitcoin(t) for t in (token, token, token.lower())]
+    outcomes = [r.outcome(h)["status"] for h in handles]
+    assert len(r.payments()) == 1, f"paid {len(r.payments())} times"
+    assert outcomes.count("sent") == 1, outcomes
+
+
+@case
+def power_cut_during_the_delay(rig):
+    """A request waiting out its delay survives a power cut and is paid once."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.power_cut()
+    assert not r.payments()
+    r.start()
+    assert r.outcome(handle)["status"] == "sent"
+    assert len(r.payments()) == 1, r.payments()
+
+
+@case
+def power_cut_during_a_payment(rig):
+    """A payment cut off half-way is never repeated, and somebody hears about it."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.node(answer_delay_s=30)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.until(lambda: r.payments(), 30, "the payment to start")
+    r.power_cut()
+    r.node()
+    r.start()
+    # The petitioner is not told that it failed ...
+    assert r.outcome(handle)["status"] == "unknown"
+    # ... the operator is told to look ...
+    assert r.events("action_interrupted"), "no audit event for the interrupted payment"
+    # ... and the destination cannot be used for a second payment.
+    r.outcome(r.send_bitcoin(token))
+    assert len(r.payments()) == 1, f"paid {len(r.payments())} times"
+
+
+@case
+def power_cut_with_a_second_payment_waiting(rig):
+    """A power cut during one payment does not lose the next one in line."""
+    r = rig()
+    first, second = r.register(ADDRESS_A), r.register(ADDRESS_B)
+    r.start()
+    handles = [r.send_bitcoin(first), r.send_bitcoin(second)]
+    r.power_cut()
+    time.sleep(16)  # both are overdue by now
+    r.node(answer_delay_s=30)
+    r.start()
+    r.until(lambda: r.payments(), 30, "a payment to start")
+    r.power_cut()
+    r.node()
+    r.start()
+    for handle in handles:
+        r.outcome(handle)
+    assert len(r.payments(ADDRESS_A)) == 1, r.payments()
+    assert len(r.payments(ADDRESS_B)) == 1, r.payments()
+
+
+@case
+def node_answers_too_late(rig):
+    """A payment with no answer in time counts as made: no second try."""
+    r = rig(BITCOIN_CLI_TIMEOUT_S=2)
+    token = r.register(ADDRESS_A)
+    r.node(answer_delay_s=6)
+    r.start()
+    assert r.outcome(r.send_bitcoin(token))["status"] == "unknown"
+    r.node()
+    assert r.outcome(r.send_bitcoin(token))["status"] == "failed"
+    assert len(r.payments()) == 1, f"paid {len(r.payments())} times"
+    assert r.events("action_outcome_unknown"), "the operator is not told to check"
+
+
+@case
+def withdrawn_while_waiting(rig):
+    """Taking the approval away during the delay stops the payment."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.approve(None, text="approvals: []\n")
+    assert r.outcome(handle)["status"] == "failed"
+    assert not r.payments(), r.payments()
+
+
+@case
+def allowance_with_two_requests_in_flight(rig):
+    """The eCash allowance holds for requests that have not run yet."""
+    r = rig(mode="ecash")
+    r.allowance(5000)
+    r.start()
+    handles = [r.ask(op="fund_ecash", amount_sats=5000)["handle"] for _ in range(3)]
+    outcomes = [r.outcome(h)["status"] for h in handles]
+    assert outcomes.count("funded") == 1, outcomes
+    assert len(r.payments()) == 1, f"paid for {len(r.payments())} times 5000 sats"
+
+
+@case
+def allowance_after_a_lost_funding(rig):
+    """Sats paid to the mint stay counted when the token never came back."""
+    r = rig(mode="ecash")
+    r.allowance(5000)
+    r.node(mint_refuses=True)
+    r.start()
+    lost = r.ask(op="fund_ecash", amount_sats=5000)["handle"]
+    assert r.outcome(lost, 120)["status"] == "unknown"
+    assert len(r.payments()) == 1
+    r.node()
+    assert r.outcome(r.ask(op="fund_ecash", amount_sats=5000)["handle"])["status"] == "failed"
+    assert len(r.payments()) == 1, "funded past the allowance"
+    # The operator can only claim the money back with the quote number.
+    assert any("QUOTE" in json.dumps(e) for e in r.events()), "the mint quote id is not in the audit log"
+
+
+@case
+def mint_claims_to_have_paid(rig):
+    """Only sats that reached our own node count as returned eCash."""
+    r = rig(mode="ecash")
+    r.allowance(5000)
+    r.start()
+    token = r.outcome(r.ask(op="fund_ecash", amount_sats=5000)["handle"])["token"]
+    r.node(mint_lies=True)
+    assert r.outcome(r.ask(op="defund_ecash", token=token)["handle"], 120)["status"] == "unknown"
+    assert r.outcome(r.ask(op="fund_ecash", amount_sats=5000)["handle"])["status"] == "failed"
+    assert len(r.payments()) == 1, r.payments()
+
+
+@case
+def no_route(rig):
+    """When LND reports that it paid nothing, the destination can be used again."""
+    r = rig(mode="lightning")
+    token = r.register(_invoice("lntbs10u"))
+    r.node(no_route=True)
+    r.start()
+    pay = dict(op="manage_lightning", recipient_token=token, amount_msats=1_000_000)
+    assert r.outcome(r.ask(**pay)["handle"])["status"] == "failed"
+    r.node()
+    assert r.outcome(r.ask(**pay)["handle"])["status"] == "sent"
+    assert len(r.payments()) == 1, r.payments()
+
+
+@case
+def invoice_larger_than_declared(rig):
+    """A Lightning payment of another amount than the one approved is not made."""
+    r = rig(mode="lightning")
+    token = r.register(_invoice("lntbs5m"))  # 500,000 sats
+    r.start()
+    reply = r.ask(op="manage_lightning", recipient_token=token, amount_msats=1_000_000)
+    assert r.outcome(reply["handle"])["status"] == "failed"
+    assert not r.payments(), r.payments()
+
+
+@case
+def fees_are_capped(rig):
+    """Every payment command carries a fee limit."""
+    r = rig(mode="ecash")
+    r.allowance(5000)
+    token = r.register(ADDRESS_A)
+    invoice = r.register(_invoice("lntbs10u"))  # 1,000 sats
+    r.start()
+    handles = [
+        r.send_bitcoin(token),
+        r.ask(op="manage_lightning", recipient_token=invoice, amount_msats=1_000_000)["handle"],
+        r.ask(op="fund_ecash", amount_sats=5000)["handle"],
+    ]
+    for handle in handles:
+        assert r.outcome(handle)["status"] in ("sent", "funded")
+    for call in r.calls("lncli", "payinvoice"):
+        assert any(a.startswith("--fee_limit") for a in call), call
+    for call in r.calls("lncli", "sendcoins"):
+        assert any(a.startswith("--sat_per_vbyte") for a in call), call
+    assert r.calls("lncli", "payinvoice") and r.calls("lncli", "sendcoins")
+
+
+@case
+def fee_spike(rig):
+    """When the network is too expensive, an on-chain payment is not made."""
+    r = rig(mode="lightning")
+    token = r.register(ADDRESS_A)
+    r.node(fee_sat=90_000, sat_per_vbyte=600)
+    r.start()
+    assert r.outcome(r.send_bitcoin(token))["status"] == "failed"
+    assert not r.payments(), r.payments()
+
+
+@case
+def node_on_another_network(rig):
+    """A node on another network than the configured one is never paid from."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    r.send_bitcoin(token)
+    r.node(chain="main")
+    r.until(lambda: r.events("action_postponed"), 30, "the payment to be put off")
+    assert "main" in r.events("action_postponed")[0]["payload"]["reason"]
+    assert not r.payments(), r.payments()
+
+
+@case
+def node_down_when_due(rig):
+    """A payment that falls due while the node is down waits, then is paid once."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.node(down=True)
+    time.sleep(17)
+    assert not r.payments()
+    r.node()
+    assert r.outcome(handle, 60)["status"] == "sent"
+    assert len(r.payments()) == 1, r.payments()
+
+
+@case
+def node_down_at_start(rig):
+    """A node that is slow to come up does not fill the audit log."""
+    r = rig()
+    r.node(down=True)
+    r.start()
+    time.sleep(15)
+    failures = len(r.events("snapshot_refresh_failed"))
+    assert failures <= 6, f"{failures} audit lines in 15 s"
+    r.node()
+    r.until(lambda: r.events("snapshot_refresh"), 60, "the first balance reading")
+
+
+@case
+def second_arbiter(rig):
+    """A second arbiter started by mistake gives up and touches nothing."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.node(answer_delay_s=5)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.until(lambda: r.payments(), 30, "the payment to start")
+    second = r.launch()
+    try:
+        assert second.wait(timeout=20) != 0, "the second one must report an error"
+    finally:
+        if second.poll() is None:
+            os.killpg(second.pid, signal.SIGKILL)
+    assert r.outcome(handle)["status"] == "sent"
+    assert len(r.payments()) == 1, r.payments()
+    assert "Traceback" not in (r.dir / "arbiter.out").read_text()
+
+
+@case
+def full_disk(rig):
+    """With no room for the audit log nothing is paid; later all goes on."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.power_cut()
+    log = r.dir / "state" / "audit.log"
+    limit = 2 ** 20
+    filler = json.dumps({"event": "filler", "payload": {"x": "y" * 900}}) + "\n"
+    with open(log, "a") as f:
+        f.write(filler * ((limit - log.stat().st_size) // len(filler) - 1))
+    r.start(biggest_file=limit)
+    r.until(lambda: "audit log:" in (r.dir / "arbiter.out").read_text(), 60, "the disk to fill up")
+    time.sleep(16)
+    recorded = [e for e in r.events("action_started") if e["payload"]["handle"] == handle]
+    assert len(r.payments()) <= len(recorded), "paid without a record"
+    assert r.ask(op="query_balance") == {"status": "refused"}
+    r.power_cut()
+    r.start()
+    assert r.outcome(handle)["status"] in ("sent", "unknown")
+    assert len(r.payments()) <= 1, r.payments()
+
+
+@case
+def lost_answer(rig):
+    """A result whose reply got lost on the way can be fetched again."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.until(lambda: r.events("result_deposit"), 45, "the outcome")
+    body = json.dumps({"op": "poll", "handle": handle}).encode()
+    with socket.create_connection(("127.0.0.1", r.port)) as s:
+        s.sendall(b"POST / HTTP/1.0\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        time.sleep(0.05)  # hang up before the reply is due
+    time.sleep(12)  # the test-mode pause between two polls
+    assert r.ask(op="poll", handle=handle).get("status") == "result"
+
+
+@case
+def stalled_connection(rig):
+    """A connection that stops half-way does not stop the arbiter."""
+    r = rig()
+    r.start()
+    with socket.create_connection(("127.0.0.1", r.port)) as s:
+        s.sendall(b"POST / HTTP/1.0\r\nContent-Length: 100\r\n\r\n{")
+        started = time.monotonic()
+        reply = r.ask(timeout=25, op="poll", handle="nothing")
+        assert reply == {"status": "not_yet"}, reply
+        assert time.monotonic() - started < 20
+
+
+@case
+def dripping_connection(rig):
+    """Sending one byte now and then does not hold the arbiter either."""
+    r = rig()
+    r.start()
+    stop = threading.Event()
+
+    def drip():
+        with socket.create_connection(("127.0.0.1", r.port)) as s:
+            while not stop.wait(0.5):
+                try:
+                    s.sendall(b"P")
+                except OSError:
+                    return
+
+    t = threading.Thread(target=drip, daemon=True)
+    t.start()
+    time.sleep(0.5)
+    try:
+        assert r.ask(timeout=25, op="poll", handle="nothing") == {"status": "not_yet"}
+    finally:
+        stop.set()
+
+
+@case
+def typo_in_the_approvals(rig):
+    """A typo in the approvals refuses quietly, like any other refusal."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.approve(None, text="approvals:\n  - op: manage_bitcoin\n    destination: any\n    max_amount_sats: 50,000\n")
+    r.start()
+    assert r.outcome(r.send_bitcoin(token))["status"] == "failed"
+    assert not r.payments()
+
+
+@case
+def typo_in_the_destinations(rig):
+    """A typo in the destinations refuses quietly, like any other refusal."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    with open(r.dir / "config" / "destinations.yaml", "a") as f:
+        f.write("this is not a destination\n")
+    assert r.outcome(r.send_bitcoin(token))["status"] == "failed"
+    assert not r.payments()
+
+
+@case
+def strange_requests(rig):
+    """No request can make the arbiter hang up instead of answering."""
+    r = rig()
+    r.start()
+    strange = [
+        {"op": "poll", "handle": "\ud800"},
+        {"op": "poll", "handle": "x" * 60000},
+        {"op": "manage_bitcoin", "recipient_token": "\ud800", "amount_sats": 1000},
+        {"op": "manage_bitcoin", "recipient_token": ["a"], "amount_sats": 1000},
+        {"op": "manage_bitcoin", "recipient_token": "ABCDE4", "amount_sats": 10 ** 40},
+        {"op": "manage_bitcoin", "recipient_token": "ABCDE4", "amount_sats": True},
+        {"op": "\ud800"},
+        {"op": ""},
+        {"op": "query_channels", "x": [[[[[[]]]]]]},
+    ]
+    for request in strange:
+        reply = r.ask(**request)
+        assert reply.get("status") in ("received", "refused", "not_yet"), (request, reply)
+    for raw in (b"\x00\xff\r\n\r\n", b"GET / HTTP/1.1\r\n\r\n", b"POST / HTTP/1.0\r\nContent-Length: x\r\n\r\n",
+                b"POST / HTTP/1.0\r\nContent-Length: 200\r\n\r\n" + b"[" * 200):
+        with socket.create_connection(("127.0.0.1", r.port), timeout=20) as s:
+            s.sendall(raw)
+            s.shutdown(socket.SHUT_WR)
+            answer = b""
+            while chunk := s.recv(4096):
+                answer += chunk
+        assert answer.endswith(b'{"status":"refused"}'), (raw[:40], answer)
+
+
+@case
+def nothing_about_the_host(rig):
+    """A reply names neither the software nor the time on the arbiter's clock."""
+    r = rig()
+    r.start()
+    conn = http.client.HTTPConnection("127.0.0.1", r.port, timeout=20)
+    conn.request("POST", "/", json.dumps({"op": "poll", "handle": "h"}))
+    headers = {k.lower() for k, _ in conn.getresponse().getheaders()}
+    conn.close()
+    assert headers == {"content-type", "content-length"}, headers
+
+
+@case
+def two_balances_of_different_size(rig):
+    """The scale one balance is shown at says nothing about the other."""
+    r = rig(mode="lightning")
+    r.node(wallet_sats=50_000, channel_sats=500_000)
+    r.start()
+    r.until(lambda: len(r.events("snapshot_refresh")) >= 8, 60, "eight balance readings")
+    shown = {}
+    for e in r.events("snapshot_refresh"):
+        shown.setdefault(e["payload"]["op"], set()).add(e["payload"]["served_sats"])
+    assert all(len(v) == 1 for v in shown.values()), f"the same balance was shown as {shown}"
+
+
+@case
+def stop_during_a_payment(rig):
+    """An orderly stop lets a running payment finish and records it."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.node(answer_delay_s=4)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.until(lambda: r.payments(), 30, "the payment to start")
+    r.proc.send_signal(signal.SIGTERM)
+    r.proc.wait(timeout=30)
+    assert r.events("gateway_stop"), "no gateway_stop in the audit log"
+    r.node()
+    r.start()
+    assert r.outcome(handle)["status"] == "sent"
+    assert len(r.payments()) == 1
+
+
+@case
+def private_files(rig):
+    """Files with addresses and tokens are readable by their owner only."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    os.chmod(r.dir / "state", 0o755)
+    r.start()
+    r.send_bitcoin(token)
+    open_files = [
+        str(p.relative_to(r.dir)) for p in (r.dir / "state").iterdir() if p.stat().st_mode & 0o077
+    ]
+    assert not open_files, f"readable by others: {open_files}"
+
+
+@case
+def petcli_when_the_tunnel_is_up_but_the_arbiter_is_not(rig):
+    """petcli reports a dead link as JSON, never as a traceback."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+
+        def hang_up():
+            try:
+                while True:
+                    listener.accept()[0].close()
+            except OSError:
+                pass
+
+        threading.Thread(target=hang_up, daemon=True).start()
+        out = subprocess.run(
+            [sys.executable, str(REPO / "petitioner/src/petcli.py"), "query", "balance",
+             "--port", str(listener.getsockname()[1]), "--timeout-s", "5"],
+            capture_output=True, text=True, timeout=30,
+        )
+    assert "Traceback" not in out.stderr, out.stderr.strip().splitlines()[-1]
+    assert "_petcli_transport_error" in json.loads(out.stdout), out.stdout
+
+
+def _invoice(prefix):
+    """A bolt11 with a valid checksum, an empty body and nobody to pay."""
+    sys.path.insert(0, str(REPO / "arbiter" / "src"))
+    import registry
+    data = [0] * 104
+    check = registry._bech32_polymod(
+        registry._bech32_hrp_expand(prefix) + data + [0] * 6
+    ) ^ registry._BECH32_CONST
+    data += [(check >> 5 * (5 - i)) & 31 for i in range(6)]
+    return prefix + "1" + "".join(registry._BECH32_ALPHABET[d] for d in data)
+
+
+def _run(name, keep):
+    rigs = []
+
+    def build(*args, **kw):
+        rigs.append(Rig(*args, **kw))
+        return rigs[-1]
+
+    started = time.monotonic()
+    try:
+        CASES[name](build)
+        error = None
+    except Exception as e:
+        last = traceback.extract_tb(e.__traceback__)[-1]
+        error = f"{type(e).__name__}: {str(e) or last.line}"[:300]
+    finally:
+        for r in rigs:
+            r.close(keep)
+    return name, error, time.monotonic() - started
+
+
+def main():
+    global REPO
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0].strip())
+    p.add_argument("names", nargs="*", metavar="NAME")
+    p.add_argument("--list", action="store_true", help="print the case names")
+    p.add_argument("--repo", type=Path, help="test another checkout of the repo")
+    p.add_argument("--keep", action="store_true", help="keep the throwaway directories")
+    p.add_argument("--jobs", type=int, default=12, help="cases at the same time (default 12)")
+    args = p.parse_args()
+    if args.repo:
+        REPO = args.repo.resolve()
+    if args.list:
+        for name, fn in CASES.items():
+            print(f"{name:55} {fn.__doc__.splitlines()[0]}")
+        return 0
+    unknown = [n for n in args.names if n not in CASES]
+    if unknown:
+        p.error(f"unknown case: {', '.join(unknown)} (see --list)")
+    names = args.names or list(CASES)
+    failed = 0
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for name, error, took in pool.map(lambda n: _run(n, args.keep), names):
+            print(f"{'FAIL' if error else 'PASS'}  {name}  ({took:.0f}s)", flush=True)
+            if error:
+                failed += 1
+                print(f"      must hold: {CASES[name].__doc__.splitlines()[0]}")
+                print(f"      but: {error}")
+    print(f"\n--- fault loop: {len(names) - failed}/{len(names)} hold ---")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

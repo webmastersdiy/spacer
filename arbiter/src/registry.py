@@ -23,10 +23,11 @@ Three responsibilities:
    outcome on the petitioner side; the audit log differentiates the
    cause for operator triage.
 
-3. Consume (dispatch-side). After a successful send, the dispatch
-   layer marks the entry consumed so the same token cannot be reused.
-   The consume call is idempotent on a per-process basis: a second
-   consume against the same token returns False without rewriting.
+3. Consume (executor-side). Right BEFORE a payment starts, the
+   executor marks the entry used: only the caller that gets True may
+   pay, so a token pays at most once - also when the same token was
+   submitted twice, and also when the power goes out half-way. The
+   txid or payment hash is filled in afterwards (settle()).
 
 Token format (sp-77lxs.5): 5 random Crockford-base32 characters + 1
 Damm32 check character. Crockford-base32 is 0-9 + A-Z minus I, L,
@@ -38,8 +39,8 @@ runs.
 Address ingestion (sp-77lxs.6): bech32 (P2WPKH, P2WSH segwit),
 bech32m (P2TR taproot), and base58check (P2PKH, P2SH legacy).
 Format detection runs in fixed order (bech32m, bech32, base58check);
-first match wins. Mainnet HRPs and version bytes are refused at
-add-time per the project's no-mainnet hard rule.
+first match wins. Only destinations of the configured network are
+accepted (network.py; signet unless the operator chose mainnet).
 
 Storage substrate (bl-2lbqu4): a YAML file at arbiter/config/
 destinations.yaml. The operator owns the file and can hand-edit it
@@ -53,15 +54,18 @@ migration, and no query language between the operator and the data.
 
 Stdlib only.
 """
+import fcntl
 import hashlib
 import os
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 
 import audit
+import network
 
 
 # === Token alphabet, namespace, and Damm32 checksum ===================
@@ -210,18 +214,14 @@ def generate_token():
 # an HRP of "ln" + network + optional amount. bolt12 offers and
 # lightning addresses remain schema-reserved, not yet accepted.
 #
-# Network policy (no-mainnet hard rule): only test networks accepted.
-# bech32 HRP must be "tb" (testnet/signet) or "bcrt" (regtest); base58
-# version byte must be 0x6F (testnet/signet P2PKH) or 0xC4 (testnet/
-# signet P2SH); bolt11 network must be tb (testnet), tbs (signet), or
-# bcrt (regtest). Mainnet bech32 HRP "bc", base58 versions 0x00 / 0x05,
-# and bolt11 network "bc" (lnbc...) are refused.
+# Network policy: only the configured network is accepted
+# (network.current(): bech32 prefix, base58 version byte, bolt11
+# network code). The check runs again on every lookup, so an entry
+# from another network in the file is refused too.
 
 _BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 _BECH32_CONST = 1
 _BECH32M_CONST = 0x2BC830A3
-_TESTNET_HRPS = ("tb", "bcrt")
-_TESTNET_BASE58_VERSIONS = (0x6F, 0xC4)
 _BASE58_ALPHABET = (
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 )
@@ -249,7 +249,8 @@ def _try_bech32(s, constant):
     """Validate s as a bech32 / bech32m address with the given
     polymod constant. Returns the HRP on success, None on any
     failure (mixed case, missing separator, bad alphabet, bad
-    checksum, mainnet HRP)."""
+    checksum, another network's HRP, or a kind of address that does not
+    exist yet: anybody could take coins sent to one)."""
     if any(ord(c) < 33 or ord(c) > 126 for c in s):
         return None
     if s.lower() != s and s.upper() != s:
@@ -259,7 +260,7 @@ def _try_bech32(s, constant):
     if pos < 1 or pos + 7 > len(s) or len(s) > 90:
         return None
     hrp = s[:pos]
-    if hrp not in _TESTNET_HRPS:
+    if hrp != network.current().hrp:
         return None
     data = []
     for c in s[pos + 1:]:
@@ -269,13 +270,23 @@ def _try_bech32(s, constant):
         data.append(v)
     if _bech32_polymod(_bech32_hrp_expand(hrp) + data) != constant:
         return None
+    # The first value is the witness version, the last six are the
+    # checksum. In between, 20 bytes take 32 values, and 32 bytes take
+    # 52, of which the last has four unused bits.
+    version, program = data[0], data[1:-6]
+    if constant == _BECH32_CONST:
+        known = version == 0 and len(program) in (32, 52)  # P2WPKH, P2WSH
+    else:
+        known = version == 1 and len(program) == 52  # P2TR
+    if not known or (len(program) == 52 and program[-1] & 0b1111):
+        return None
     return hrp
 
 
 def _try_base58check(s):
     """Validate s as a base58check address. Returns the version byte
     on success, None on any failure (non-alphabet, bad checksum,
-    wrong payload length, mainnet version)."""
+    wrong payload length, another network's version)."""
     if not s or any(c not in _BASE58_ALPHABET for c in s):
         return None
     n = 0
@@ -297,7 +308,7 @@ def _try_base58check(s):
     if h != csum:
         return None
     version = payload[0]
-    if version not in _TESTNET_BASE58_VERSIONS:
+    if version not in network.current().base58_versions:
         return None
     return version
 
@@ -328,17 +339,17 @@ def _bolt11_network(rest):
 
 
 def _try_bolt11(s):
-    """Validate s as a BOLT-11 Lightning invoice on a test network.
-    Returns the HRP on success, None on any failure (non-string,
-    mixed case, bad charset, bad bech32 checksum, unknown network,
-    mainnet network).
+    """Validate s as a BOLT-11 Lightning invoice on the configured
+    network. Returns the HRP on success, None on any failure
+    (non-string, mixed case, bad charset, bad bech32 checksum, any
+    other network).
 
     bolt11 is bech32-coded (BIP-173 charset and polymod, classic
     constant) with two deviations that matter here: the 90-character
     cap does not apply, and the HRP is "ln" + network + optional
     amount. Field and signature semantics stay inside LND
     (lnd.payinvoice validates what it pays); this gate validates
-    string integrity and the no-mainnet network rule only."""
+    string integrity and the network only."""
     if not isinstance(s, str) or len(s) < 20:
         return None
     if any(ord(c) < 33 or ord(c) > 126 for c in s):
@@ -352,9 +363,8 @@ def _try_bolt11(s):
     if pos < 3:
         return None
     hrp = s[:pos]
-    net = _bolt11_network(hrp[2:])
-    if net is None or net == "bc":
-        return None  # unknown network, or the no-mainnet hard rule
+    if _bolt11_network(hrp[2:]) != network.current().bolt11:
+        return None
     data = []
     for c in s[pos + 1:]:
         v = _BECH32_ALPHABET.find(c)
@@ -452,10 +462,13 @@ _HEADER = """\
 # the threat model.
 #
 # Edit this file directly with any text editor. Saved changes take
-# effect on the next registry lookup (mtime-based reload, no arbiter
-# restart needed). The arbiter rewrites this file on registry_add
-# and registry_consume; any operator comments above individual
+# effect on the next registry lookup (no arbiter restart needed). The
+# arbiter rewrites this file on every `registry add` and whenever a
+# payment starts or ends; any operator comments above individual
 # entries are NOT preserved across rewrites.
+#
+# Open it, change it, save it, close it. Saving a copy that was opened
+# before a payment makes the token of that payment usable again.
 #
 # Schema (per-entry mapping):
 #   id:          int       monotonic local sequence (1, 2, 3, ...)
@@ -467,6 +480,8 @@ _HEADER = """\
 #   expires_at:  str       ISO 8601 UTC ('YYYY-MM-DDTHH:MM:SSZ')
 #   used:        bool      true once consumed
 #   consumed_by: str|~     txid (Bitcoin) or payment hash (Lightning);
+#                          "started: <handle>" while the payment runs,
+#                          and for good if nobody knows how it ended;
 #                          ~ if not used
 #
 # To add an entry from the directly-attached arbiter console, run:
@@ -479,7 +494,7 @@ _HEADER = """\
 _lock = Lock()
 _path = None
 _entries = []         # in-memory parsed view: list of dicts (see _FIELDS)
-_mtime_ns = None      # last seen file mtime in ns; None if file absent
+_stamp = None         # what the file looked like when last read (_file_stamp)
 
 
 def configure(path=None):
@@ -487,7 +502,7 @@ def configure(path=None):
     to DESTINATIONS_PATH env var, then DEFAULT_PATH. Idempotent. Does
     not require the file to exist; a missing file is treated as an
     empty registry until the first write creates it."""
-    global _path, _entries, _mtime_ns
+    global _path, _entries, _stamp
     with _lock:
         _path = Path(
             path or os.environ.get("DESTINATIONS_PATH", DEFAULT_PATH)
@@ -495,7 +510,7 @@ def configure(path=None):
         # Reset the in-memory cache so a re-configure (e.g., between
         # tests) does not serve stale entries from the previous path.
         _entries = []
-        _mtime_ns = None
+        _stamp = None
 
 
 def path():
@@ -708,45 +723,75 @@ def _finalize_entry(raw, lineno):
     return out
 
 
-def _maybe_reload():
-    """Re-read the YAML file if its mtime has changed since the last
-    successful read. Called from every read path (lookup, list,
-    utilization). A missing file is treated as an empty list with
-    mtime=None so the first operator add() can create it.
+def _file_stamp():
+    """What tells one version of the file from the next. The time alone
+    is not enough: Linux file times move in steps of a few
+    milliseconds, and two writes can fall into one step. Every rewrite
+    creates a new file, so the inode number differs."""
+    st = _path.stat()
+    return (st.st_mtime_ns, st.st_ino, st.st_size)
 
-    Caller must NOT hold _lock; this function acquires it."""
-    global _entries, _mtime_ns
+
+def _reload():
+    """Re-read the YAML file if it changed since the last successful
+    read. A missing file is an empty registry (a fresh deployment,
+    before the first add). Raises RegistryError if the file cannot be
+    read or parsed. Caller holds _lock."""
+    global _entries, _stamp
+    try:
+        stamp = _file_stamp()
+        if stamp != _stamp:
+            _entries = _parse(_path.read_text())
+            _stamp = stamp
+    except FileNotFoundError:
+        _entries = []
+        _stamp = None
+    except (OSError, ValueError) as e:
+        audit.record("registry_unreadable", {"error": str(e)[:200]})
+        raise RegistryError(f"cannot read {_path}: {e}")
+
+
+def _maybe_reload():
+    """_reload() for the read paths (lookup, list, utilization). Caller
+    must NOT hold _lock; this function acquires it."""
+    if _path is None:
+        configure()
     with _lock:
-        if _path is None:
-            configure()
+        _reload()
+
+
+@contextmanager
+def _writing():
+    """Hold the registry for one read-change-write.
+
+    Two processes rewrite this file: the arbiter, and the console
+    command `registry add`. Without a lock between them, one could undo
+    what the other just wrote, and a used token would be usable again.
+    The lock is taken on the directory, because the file itself is
+    replaced by every write."""
+    if _path is None:
+        configure()
+    _path.parent.mkdir(parents=True, exist_ok=True)
+    with _lock:
+        directory = os.open(_path.parent, os.O_RDONLY)
         try:
-            st = _path.stat()
-        except FileNotFoundError:
-            # File doesn't exist yet (fresh deployment, before the
-            # first add). Treat as empty; do not create the file
-            # here - that would be a write from a read path.
-            _entries = []
-            _mtime_ns = None
-            return
-        if _mtime_ns is not None and st.st_mtime_ns == _mtime_ns:
-            return
-        text = _path.read_text()
-        _entries = _parse(text)
-        _mtime_ns = st.st_mtime_ns
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            _reload()
+            yield
+        finally:
+            os.close(directory)  # also releases the lock
 
 
 def _persist(entries):
     """Atomically write entries to the YAML path. Tempfile + rename
     on the same filesystem is atomic on POSIX, so a reader concurrent
     with the rewrite sees either the old or the new file in full,
-    never a torn half-written file.
+    never a torn half-written file. Returns only when the new file
+    would survive a power cut.
 
-    Caller must hold _lock (so _entries and _mtime_ns updates are
+    Caller must hold _lock (so _entries and _stamp updates are
     coherent with this write)."""
-    global _entries, _mtime_ns
-    if _path is None:
-        configure()
-    _path.parent.mkdir(parents=True, exist_ok=True)
+    global _entries, _stamp
     text = _emit(entries)
     # Same-directory tempfile so os.replace() is a rename within one
     # filesystem (cross-fs rename would not be atomic).
@@ -759,24 +804,29 @@ def _persist(entries):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, _path)
+        # The rename is on disk only once the directory is.
+        directory = os.open(_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     except Exception:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
         raise
-    # Refresh the cached mtime after the rename so the next read does
-    # not trigger a redundant reload of our own write.
-    st = _path.stat()
+    # Remember our own write so the next read does not reload it.
     _entries = list(entries)
-    _mtime_ns = st.st_mtime_ns
+    _stamp = _file_stamp()
 
 
 # === Errors and public API ===========================================
 
 class RegistryError(Exception):
     """Raised for operator-facing failures: address-validation failure
-    at the console, namespace exhaustion on token generation. The
+    at the console, namespace exhaustion on token generation, a file
+    that cannot be read (a typo from a hand edit). The
     petitioner-facing path collapses every failure to "destination
     unavailable" via the gateway; this exception is for the
     operator-side console flow only."""
@@ -802,12 +852,19 @@ def add(real, expires_in_days=DEFAULT_EXPIRY_DAYS):
             "registry_add_invalid",
             {"reason": "unrecognized_format", "input_len": len(real)},
         )
-        raise RegistryError("address did not match any accepted format")
+        raise RegistryError(
+            f"not a valid {network.current().name} address or invoice "
+            f"(SPACER_NETWORK chooses the network)"
+        )
     canon = canonicalize(real, fmt)
+    if fmt == "bolt11" and _try_bolt11(canon) == "ln" + network.current().bolt11:
+        audit.record("registry_add_invalid", {"reason": "invoice_without_amount"})
+        raise RegistryError(
+            "this invoice does not say how much it asks for; ask for one that does"
+        )
     now = time.time()
     expires = now + float(expires_in_days) * 86400.0
-    _maybe_reload()
-    with _lock:
+    with _writing():
         # Snapshot the existing token set so collision detection is
         # cheap and consistent with the persisted state.
         existing_tokens = {e["token"] for e in _entries}
@@ -865,8 +922,11 @@ def lookup(token):
       ("expired", None, None)      - past expires_at
       ("used", None, None)         - already consumed
       ("anomalous", None, None)    - re-validation of stored address
-                                     failed (defense in depth; should
-                                     never fire in normal operation)
+                                     failed: storage is corrupt, or the
+                                     entry is from another network
+      ("unreadable", None, None)   - the file has a typo or cannot be
+                                     opened; nothing resolves until the
+                                     operator fixes it
 
     The caller collapses every non-"ok" outcome to the same uniform
     "destination unavailable" response per §4.7's refusal behavior.
@@ -885,7 +945,10 @@ def lookup(token):
             {"reason": "bad_checksum", "token_len": len(token)},
         )
         return ("bad_checksum", None, None)
-    _maybe_reload()
+    try:
+        _maybe_reload()
+    except RegistryError:
+        return ("unreadable", None, None)
     match = None
     for e in _entries:
         if e["token"] == norm:
@@ -929,59 +992,56 @@ def lookup(token):
     return ("ok", real, fmt)
 
 
-def consume(token, consumed_by):
-    """Mark the entry consumed after a successful send. Called by the
-    dispatch layer when bitcoind/LND returns a txid (Bitcoin) or
-    payment hash (Lightning).
+def consume(token, real, handle):
+    """Mark the entry used. Called by the executor right before it pays.
 
-    Returns True on the first successful consume, False otherwise
-    (already used, unknown, or bad checksum). The lock + rewrite
-    makes consume race-safe against a concurrent in-process
-    consume, but not against an operator hand-editing the YAML at
-    the same instant; that race is accepted (operator edits are
-    human-slow and the arbiter is single-process by design).
+    True means: the entry is still there, still unused, still points to
+    `real`, and the mark is on disk. Only then may the payment start.
+    False means that nothing may be paid: another request with the same
+    token was faster, or the operator removed or changed the entry
+    while the action was waiting.
 
-    Note: consume does NOT re-check expires_at. The lookup-time gate
-    is the precondition; once the action was authorized at lookup,
-    the post-action record-keeping must record use even if the entry
-    crossed its expiry between lookup and consume (the action delay
-    window can span hours).
+    Until settle() fills in the txid, consumed_by names the request
+    ("started: <handle>"). An entry that keeps saying so belongs to a
+    payment whose outcome nobody confirmed.
+
+    Expiry is deliberately not checked again: the action delay can span
+    hours, and the lookup already decided.
     """
-    if not isinstance(token, str):
-        audit.record(
-            "registry_consume_anomalous",
-            {"reason": "bad_checksum", "type": type(token).__name__},
-        )
-        return False
     norm = normalize_token(token)
-    if not validate_token_format(norm):
-        audit.record(
-            "registry_consume_anomalous",
-            {"reason": "bad_checksum", "token_len": len(token)},
-        )
-        return False
-    _maybe_reload()
-    with _lock:
-        new_entries = []
-        flipped = False
-        for e in _entries:
-            if e["token"] == norm and not e["used"]:
-                new_entries.append({**e, "used": True, "consumed_by": consumed_by})
-                flipped = True
-            else:
-                new_entries.append(e)
-        if not flipped:
-            audit.record(
-                "registry_consume_refuse",
-                {"token": norm, "consumed_by": consumed_by},
-            )
-            return False
-        _persist(new_entries)
+    try:
+        with _writing():
+            free = [
+                e for e in _entries
+                if e["token"] == norm and e["real"] == real and not e["used"]
+            ]
+            if free:
+                _set(norm, used=True, consumed_by=f"started: {handle}")
+    except RegistryError:
+        free = []
     audit.record(
-        "registry_consume",
-        {"token": norm, "consumed_by": consumed_by},
+        "registry_consume" if free else "registry_consume_refuse",
+        {"token": norm, "handle": handle},
     )
-    return True
+    return bool(free)
+
+
+def settle(token, consumed_by):
+    """Fill in how the payment of a consumed entry ended: its txid or
+    payment hash, or None if the node reported that nothing was paid -
+    then the token is free for another try."""
+    norm = normalize_token(token)
+    with _writing():
+        _set(norm, used=consumed_by is not None, consumed_by=consumed_by)
+    audit.record("registry_settle", {"token": norm, "consumed_by": consumed_by})
+
+
+def _set(token, **changes):
+    """Change fields of one entry and write the file. Caller is inside
+    _writing()."""
+    _persist([
+        {**e, **changes} if e["token"] == token else e for e in _entries
+    ])
 
 
 def utilization():
@@ -1090,10 +1150,6 @@ if __name__ == "__main__":
     assert detect_format(
         "tb1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkgkkf5"
     ) == "bech32m"
-    # bech32 regtest P2WPKH, exercises the second testnet HRP.
-    assert detect_format(
-        "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202"
-    ) == "bech32"
     # bech32m testnet P2TR (BIP-350 vector).
     assert detect_format(
         "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c"
@@ -1102,12 +1158,25 @@ if __name__ == "__main__":
     assert detect_format("mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn") == "base58check"
     assert detect_format("2N2JD6wb56AfK4tfmM6PwdVmoYk2dCKf4Br") == "base58check"
 
-    # Mainnet must be refused.
-    assert detect_format(
-        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
-    ) is None
-    assert detect_format("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2") is None
-    assert detect_format("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy") is None
+    # Each network accepts its own destinations and nobody else's. The
+    # default, signet, must refuse real bitcoin.
+    by_network = {
+        "signet": ("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",),
+        "regtest": ("bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202",),
+        "mainnet": (
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2",
+            "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
+        ),
+    }
+    for chosen in by_network:
+        os.environ["SPACER_NETWORK"] = chosen
+        for owner, addresses in by_network.items():
+            for address in addresses:
+                assert (detect_format(address) is not None) == (owner == chosen), (
+                    chosen, address
+                )
+    del os.environ["SPACER_NETWORK"]
 
     # Garbage must be refused.
     assert detect_format("") is None
@@ -1130,28 +1199,34 @@ if __name__ == "__main__":
     # correct bech32 checksum), verifiable from first principles with
     # the module's own polymod - the same discipline as the on-chain
     # vectors above. Real signet invoices are exercised live.
-    def _mk_bolt11(hrp, payload_len=40):
-        data = [0] * payload_len
+    def _encode(hrp, data, constant=_BECH32_CONST):
         poly = _bech32_polymod(
             _bech32_hrp_expand(hrp) + data + [0] * 6
-        ) ^ _BECH32_CONST
+        ) ^ constant
         checksum = [(poly >> 5 * (5 - i)) & 31 for i in range(6)]
         return hrp + "1" + "".join(
             _BECH32_ALPHABET[d] for d in data + checksum
         )
 
-    # Test networks accepted: signet (tbs), testnet (tb), regtest
-    # (bcrt), with and without an HRP amount.
+    def _mk_bolt11(hrp):
+        return _encode(hrp, [0] * 40)
+
+    # The configured network only, with and without an HRP amount.
     assert detect_format(_mk_bolt11("lntbs")) == "bolt11"
     assert detect_format(_mk_bolt11("lntbs4310n")) == "bolt11"
-    assert detect_format(_mk_bolt11("lntb500u")) == "bolt11"
-    assert detect_format(_mk_bolt11("lnbcrt1m")) == "bolt11"
+    assert detect_format(_mk_bolt11("lntb500u")) is None
+    assert detect_format(_mk_bolt11("lnbcrt1m")) is None
+    os.environ["SPACER_NETWORK"] = "mainnet"
+    assert detect_format(_mk_bolt11("lnbc10u")) == "bolt11"
+    assert detect_format(_mk_bolt11("lntbs10u")) is None
+    assert detect_format(_mk_bolt11("lnbcrt10u")) is None
+    del os.environ["SPACER_NETWORK"]
     # Uppercase form accepted (bech32 all-upper variant)...
     assert detect_format(_mk_bolt11("lntbs256n").upper()) == "bolt11"
     # ...and canonicalized to lowercase for storage.
     up = _mk_bolt11("lntbs256n").upper()
     assert canonicalize(up, "bolt11") == up.lower()
-    # Mainnet refused (no-mainnet hard rule): lnbc + amount / bare.
+    # Mainnet refused unless chosen: lnbc + amount / bare.
     assert detect_format(_mk_bolt11("lnbc10n")) is None
     assert detect_format(_mk_bolt11("lnbc")) is None
     # Unknown network refused (lntbx is not tb + amount "x...").
@@ -1163,6 +1238,32 @@ if __name__ == "__main__":
     # Mixed case refused, mirroring the on-chain bech32 rule.
     mixed = good[: len("lntbs") + 3].upper() + good[len("lntbs") + 3:]
     assert detect_format(mixed) is None
+
+    # On-chain: only the kinds of address that exist, each with its own
+    # length and checksum. (witness version, 5-bit values, checksum)
+    for version, length, constant, expected in (
+        (0, 32, _BECH32_CONST, "bech32"),
+        (0, 52, _BECH32_CONST, "bech32"),
+        (1, 52, _BECH32M_CONST, "bech32m"),
+        (0, 32, _BECH32M_CONST, None),
+        (1, 52, _BECH32_CONST, None),
+        (0, 40, _BECH32_CONST, None),
+        (1, 32, _BECH32M_CONST, None),
+        (2, 52, _BECH32M_CONST, None),
+    ):
+        made = _encode("tb", [version] + [0] * length, constant)
+        assert detect_format(made) == expected, (version, length, expected)
+
+    # An invoice that names no amount cannot be approved.
+    try:
+        add(_mk_bolt11("lntbs"))
+        raise AssertionError("an invoice without an amount must be refused")
+    except RegistryError as e:
+        assert "how much" in str(e), e
+    # ("1" also ends the prefix: do not take 10u for "no amount")
+    assert lookup(add(_mk_bolt11("lntbs10u"))[1])[0] == "ok"
+    tmp_yaml.unlink()
+    configure(tmp_yaml)
 
     # --- add / lookup happy path -------------------------------------
     addr = "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr"
@@ -1211,21 +1312,61 @@ if __name__ == "__main__":
     status, _, _ = lookup(spare)
     assert status == "unknown", status
 
-    # --- Consume idempotency -----------------------------------------
-    assert consume(token, "txid_smoke") is True
-    assert consume(token, "txid_smoke_again") is False
+    # --- Consume: once, and only for the address that was approved ---
+    def on_disk(tok):
+        return [e for e in _parse(tmp_yaml.read_text()) if e["token"] == tok][0]
+
+    assert consume(token, "tb1qsomewhereelse", "h1") is False
+    assert consume(token, addr, "h1") is True
+    assert on_disk(token)["consumed_by"] == "started: h1"
+    assert consume(token, addr, "h2") is False
     status, _, _ = lookup(token)
     assert status == "used", status
-    # Bad-checksum consume returns False without touching state.
-    assert consume("nope", "x") is False
-    assert consume(None, "x") is False
+    # The node said that nothing was paid: free for another try.
+    settle(token, None)
+    assert lookup(token)[0] == "ok"
+    assert consume(token, addr, "h3") is True
+    settle(token, "txid_smoke")
+    assert on_disk(token)["used"] is True
+    assert on_disk(token)["consumed_by"] == "txid_smoke"
+    assert consume(token, addr, "h4") is False
+    # An unknown token returns False without touching state.
+    assert consume("nope", addr, "x") is False
 
-    # Re-parse: the consume() rewrote the YAML and the flipped state
-    # is now persistent. Confirms the rewrite path round-trips.
-    reparsed = _parse(tmp_yaml.read_text())
-    consumed = [e for e in reparsed if e["token"] == token]
-    assert len(consumed) == 1 and consumed[0]["used"] is True
-    assert consumed[0]["consumed_by"] == "txid_smoke"
+    # Twenty threads want the same token: one gets it.
+    import threading
+    _, contested = add(addr)
+    won = []
+    threads = [
+        threading.Thread(target=lambda i=i: won.append(consume(contested, addr, f"t{i}")))
+        for i in range(20)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert won.count(True) == 1, won
+
+    # Another process adds entries while this one consumes: nobody's
+    # change gets lost.
+    import subprocess
+    adder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import registry, audit; audit.configure(); registry.configure()\n"
+         f"for _ in range(20): registry.add({addr!r})"],
+        cwd=Path(__file__).parent,
+        env={**os.environ, "AUDIT_LOG_PATH": str(tmp_audit) + ".2",
+             "DESTINATIONS_PATH": str(tmp_yaml), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    mine = []
+    while adder.poll() is None or len(mine) < 5:
+        _, tok = add(addr)
+        assert consume(tok, addr, "h") is True
+        mine.append(tok)
+    assert adder.returncode == 0
+    assert all(on_disk(tok)["used"] for tok in mine), "a used token came back"
+    assert len(_parse(tmp_yaml.read_text())) == 2 + 20 + len(mine)
+    os.unlink(str(tmp_audit) + ".2")
 
     # --- Mtime-based reload ------------------------------------------
     # The operator's hand-edit path: replace the file directly, lookup
@@ -1282,6 +1423,19 @@ if __name__ == "__main__":
     status, _, _ = lookup(token3)
     assert status == "anomalous", status
 
+    # --- A typo in the file resolves nothing, and says so ------------
+    healthy = tmp_yaml.read_text()
+    tmp_yaml.write_text(healthy + "this is not a destination\n")
+    assert lookup(edited_token)[0] == "unreadable"
+    assert consume(edited_token, edited_addr, "h") is False
+    try:
+        add(addr)
+        raise AssertionError("add must not overwrite a file it cannot read")
+    except RegistryError as e:
+        assert "line" in str(e), e
+    tmp_yaml.write_text(healthy)
+    assert lookup(edited_token)[0] == "ok"
+
     # --- Add invalid address -----------------------------------------
     raised = False
     try:
@@ -1335,7 +1489,7 @@ if __name__ == "__main__":
     # Force every generate_token() call to return the same value.
     # First add: succeeds (assuming the value isn't already in the
     # YAML, which we ensure explicitly). Second add: every retry
-    # collides on the in-memory token set, loop hits
+    # collides on the in-memory token set, the loop hits
     # MAX_COLLISION_RETRY, raises.
     fixed = generate_token()
     existing = {e["token"] for e in _entries}
@@ -1383,7 +1537,7 @@ if __name__ == "__main__":
     status, real_ln, fmt_ln = lookup(token_ln)
     assert status == "ok" and fmt_ln == "bolt11", (status, fmt_ln)
     assert real_ln == inv.lower(), real_ln
-    assert consume(token_ln, "smoke_payment_hash") is True
+    assert consume(token_ln, real_ln, "h_ln") is True
     status, _, _ = lookup(token_ln)
     assert status == "used", status
 

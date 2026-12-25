@@ -137,7 +137,7 @@ def _pick_transition_delay_s():
     """Pick a transition delay. Test-mode 5-15s, matching timing.py's
     action / result bands. Production needs a multi-day randomized
     delay (GLOSSARY) and is gated upstream by _require_test_mode()."""
-    return random.uniform(_TEST_TRANSITION_MIN_S, _TEST_TRANSITION_MAX_S)
+    return random.SystemRandom().uniform(_TEST_TRANSITION_MIN_S, _TEST_TRANSITION_MAX_S)
 
 
 def _read_state(conn):

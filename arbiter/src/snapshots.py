@@ -129,7 +129,7 @@ def _refresh_window_s():
     raising here means no row is ever written outside test mode, so
     the gateway's no-snapshot refusal is the production behavior."""
     if _mode() == "test":
-        return random.uniform(_TEST_REFRESH_MIN_S, _TEST_REFRESH_MAX_S)
+        return random.SystemRandom().uniform(_TEST_REFRESH_MIN_S, _TEST_REFRESH_MAX_S)
     raise NotImplementedError(
         "production snapshot-refresh epoch is blocked on sp-77lxs.3 "
         "(dynamic window calculation, per-rail floors); set "

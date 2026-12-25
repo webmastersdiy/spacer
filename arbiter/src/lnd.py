@@ -52,16 +52,17 @@ import os
 import subprocess
 from pathlib import Path
 
-# Deployment defaults match §9 (repository layout) and the
-# test-harness/scripts/lncliA wrapper. All env-overridable so the
-# test harness or a redeployment can point at an alternative install
-# layout without editing source. Defaults are absolute paths under
-# the user's home so the arbiter does not depend on the caller's CWD.
-DEFAULT_BIN = Path.home() / "spacer" / "arbiter" / "bin" / "lncli"
-DEFAULT_TLS_CERT = Path.home() / "spacer" / "arbiter" / "lnd" / "tls.cert"
-DEFAULT_MACAROON = Path.home() / "spacer" / "arbiter" / "lnd" / "admin.macaroon"
+import network
+
+# Deployment defaults match §9 (repository layout): next to src/,
+# wherever the arbiter is installed. All env-overridable so the test
+# harness or a redeployment can point at an alternative install layout
+# without editing source.
+_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BIN = _ROOT / "bin" / "lncli"
+DEFAULT_TLS_CERT = _ROOT / "lnd" / "tls.cert"
+DEFAULT_MACAROON = _ROOT / "lnd" / "admin.macaroon"
 DEFAULT_RPCSERVER = "localhost:10009"
-DEFAULT_NETWORK = "signet"
 
 # Hard cap on lncli wall time. lncli is local IPC against a
 # long-running lnd; routine RPCs return in milliseconds, but
@@ -74,6 +75,9 @@ DEFAULT_NETWORK = "signet"
 # cause. Override via LNCLI_TIMEOUT_S.
 DEFAULT_TIMEOUT_S = 60.0
 
+# Fees are chosen so that a transaction confirms in about an hour.
+FEE_TARGET_BLOCKS = 6
+
 
 class LndError(Exception):
     """Raised on any lncli failure: non-zero exit, timeout, binary
@@ -81,7 +85,12 @@ class LndError(Exception):
     dispatch layer catches this at the arbiter-internals boundary,
     audit-logs the cause, and returns the uniform refusal to the
     petitioner. The exception message stays inside the arbiter; it
-    never crosses the privacy gateway."""
+    never crosses the privacy gateway. stdout is what lncli printed
+    before it failed."""
+
+    def __init__(self, message, stdout=""):
+        super().__init__(message)
+        self.stdout = stdout
 
 
 def _bin_path():
@@ -106,12 +115,6 @@ def _rpcserver():
     """Resolve the lnd gRPC endpoint. Env override LNCLI_RPCSERVER
     takes precedence, else DEFAULT_RPCSERVER."""
     return os.environ.get("LNCLI_RPCSERVER", DEFAULT_RPCSERVER)
-
-
-def _network():
-    """Resolve the lnd network. Env override LNCLI_NETWORK takes
-    precedence, else DEFAULT_NETWORK."""
-    return os.environ.get("LNCLI_NETWORK", DEFAULT_NETWORK)
 
 
 def _timeout_s():
@@ -143,12 +146,13 @@ def _run(*args):
         f"--rpcserver={_rpcserver()}",
         f"--tlscertpath={_tls_cert()}",
         f"--macaroonpath={_macaroon()}",
-        f"--network={_network()}",
+        f"--network={network.current().name}",
     ] + [str(a) for a in args]
     try:
         result = subprocess.run(
             cmd,
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=_timeout_s(),
             check=False,
@@ -167,7 +171,8 @@ def _run(*args):
         # verbatim.
         raise LndError(
             f"lncli exited {result.returncode}: "
-            f"{result.stderr.strip()[:200]}"
+            f"{result.stderr.strip()[:200]}",
+            result.stdout,
         )
     return result.stdout
 
@@ -216,13 +221,58 @@ def channelbalance():
     return _run_json("channelbalance")
 
 
+def not_ready(channels):
+    """Why no payment may start right now, or None if one may. Raises
+    LndError if the node does not answer at all. channels says whether
+    the payment needs a Lightning channel: after a restart it takes LND
+    a while to reach its peers again."""
+    info = getinfo()
+    ours = network.current()
+    networks = [c.get("network") for c in info.get("chains") or []]
+    if not networks or any(n not in ours.node_names for n in networks):
+        return f"the node is on {networks}, not {ours.name}"
+    if not info.get("synced_to_chain"):
+        return "the node is still catching up with the chain"
+    if channels and not info.get("num_active_channels"):
+        return "no channel is active"
+    return None
+
+
+def estimatefee(address, amount_sat):
+    """What sending amount_sat to address would cost right now: (fee in
+    sats, fee rate in sat/vB). Nothing is sent. Raises LndError if the
+    wallet cannot pay the amount plus the fee."""
+    out = _run_json(
+        "estimatefee",
+        f"--conf_target={FEE_TARGET_BLOCKS}",
+        json.dumps({address: int(amount_sat)}),
+    )
+    return int(out["fee_sat"]), max(1, int(out["sat_per_vbyte"]))
+
+
+def decodepayreq(payment_request):
+    """Read a BOLT-11 invoice without paying it. The caller needs
+    num_msat (what it really asks for), timestamp and expiry (both in
+    seconds) and payment_hash (what to look for after a crash)."""
+    return _run_json("decodepayreq", f"--pay_req={payment_request}")
+
+
+def lookupinvoice(payment_hash):
+    """What this node knows about an invoice of its own. state is
+    SETTLED once the sats are here, and amt_paid_sat says how many."""
+    return _run_json("lookupinvoice", payment_hash)
+
+
 # State-changing RPCs. These are gated by the recipient address
 # registry upstream in the gateway: the gateway resolves the
 # petitioner's recipient_token to a real destination before dispatch
 # reaches this module, so the destination arg is always
 # operator-approved by construction (§4.7).
+#
+# LndError does not prove that nothing was sent: the answer can get
+# lost after the payment. The caller must not pay again.
 
-def sendcoins(address, amount_sat):
+def sendcoins(address, amount_sat, sat_per_vbyte, label):
     """Send amount_sat satoshis on-chain to address. Returns the
     txid (64-char lowercase hex) extracted from lncli's JSON
     response.
@@ -250,9 +300,17 @@ def sendcoins(address, amount_sat):
       a string of digits); never a Python float. lncli's --amt
       takes integer satoshis, so float values would either be
       rejected or silently truncated.
+    - sat_per_vbyte is the rate estimatefee() returned, after the
+      caller checked its fee.
+    - label stays in our own wallet. `lncli listchaintxns` shows it, so
+      a send whose answer got lost can be found again.
     """
     out = _run_json(
-        "sendcoins", f"--addr={address}", f"--amt={amount_sat}"
+        "sendcoins",
+        f"--addr={address}",
+        f"--amt={amount_sat}",
+        f"--sat_per_vbyte={sat_per_vbyte}",
+        f"--label={label}",
     )
     txid = (out.get("txid") or "").strip()
     if len(txid) != 64 or any(c not in "0123456789abcdef" for c in txid):
@@ -260,12 +318,19 @@ def sendcoins(address, amount_sat):
     return txid
 
 
-def payinvoice(payment_request):
-    """Pay a BOLT-11 invoice. Returns the lncli payinvoice JSON dict
-    (status, payment_preimage, payment_hash, value_msat, fee_msat,
-    failure_reason, htlcs, ...). The gateway redacts fields and
-    bands the success/fail signal + fee band before the petitioner
-    sees it.
+def payinvoice(payment_request, fee_limit_sat):
+    """Pay a BOLT-11 invoice, for at most fee_limit_sat in routing
+    fees. Returns the lncli payinvoice JSON dict (status,
+    payment_preimage, payment_hash, value_msat, fee_msat,
+    failure_reason, htlcs, ...).
+
+    status SUCCEEDED means paid. FAILED means that LND gave up and
+    nothing was paid; lncli then exits non-zero, but still prints the
+    dict. Anything else means that nobody knows yet.
+
+    --timeout stops the search for a route after half of our own
+    waiting time, so that LND can report a failure before we stop
+    listening.
 
     -f (force) suppresses lncli's interactive y/N confirmation
     prompt. Without it lncli would block on stdin for a
@@ -289,14 +354,24 @@ def payinvoice(payment_request):
       registry pseudonym; the gateway resolves the token to the
       real invoice before this function is called.
     """
-    return _run_json(
-        "payinvoice", "-f", "--json", f"--pay_req={payment_request}"
-    )
+    try:
+        return _run_json(
+            "payinvoice", "-f", "--json",
+            f"--fee_limit={int(fee_limit_sat)}",
+            f"--timeout={max(1, int(_timeout_s() / 2))}s",
+            f"--pay_req={payment_request}",
+        )
+    except LndError as e:
+        try:
+            return json.loads(e.stdout)
+        except ValueError:
+            raise e
 
 
-def addinvoice(amount_sat, memo=None):
+def addinvoice(amount_sat):
     """Create a BOLT-11 invoice on this node for amount_sat satoshis.
-    Returns the payment_request string (a `lntbs...`/`lnbc...` bolt11).
+    Returns (payment_request, payment_hash): the `lntbs...`/`lnbc...`
+    bolt11, and what lookupinvoice() needs.
 
     This is the defund melt target (doc 07 §3): the eCash executor
     swap-claims a token at the pinned mint, then melts the proofs to
@@ -310,25 +385,21 @@ def addinvoice(amount_sat, memo=None):
     - amount_sat is an integer number of satoshis. lncli's --amt takes
       integer sats, so pass an int (or a string of digits), never a
       float.
-    - memo is optional and stays arbiter-internal: it is attached to
-      the invoice for operator-side bookkeeping and never crosses the
-      privacy gateway. Defund invoices are short-lived and node-local.
 
-    Per §4.3, this returns only the bolt11; the preimage, r_hash, and
-    add_index stay inside lnd and are not surfaced to the caller (the
-    melt only needs the payment_request)."""
-    args = ["addinvoice", f"--amt={int(amount_sat)}"]
-    if memo is not None:
-        args.append(f"--memo={memo}")
-    out = _run_json(*args)
+    No memo: it would be part of the invoice, and the mint would read
+    it. --private puts a hint into the invoice that lets the mint find
+    our unannounced channels (openchannel's default); without it the
+    mint finds no route to us."""
+    out = _run_json("addinvoice", f"--amt={int(amount_sat)}", "--private")
     payment_request = (out.get("payment_request") or "").strip()
+    payment_hash = (out.get("r_hash") or "").strip()
     # A bolt11 is never empty; signet/mainnet invoices both start with
     # the human-readable "ln" prefix. Shape-check defensively, mirroring
     # sendcoins' txid validation, so a malformed lncli response fails
     # loudly at the boundary rather than melting against a junk target.
-    if not payment_request.startswith("ln"):
+    if not payment_request.startswith("ln") or not payment_hash:
         raise LndError(f"unexpected addinvoice output: {out!r}")
-    return payment_request
+    return payment_request, payment_hash
 
 
 def openchannel(node_pubkey, local_amount_sat, private=True):
@@ -398,7 +469,7 @@ while [ $# -gt 0 ]; do
 done
 case "$1" in
   getinfo)
-    printf '{{"identity_pubkey":"02abc","alias":"node-A","synced_to_chain":true,"block_height":42}}'
+    printf '{{"identity_pubkey":"02abc","alias":"node-A","synced_to_chain":true,"block_height":42,"num_active_channels":0,"chains":[{{"chain":"bitcoin","network":"signet"}}]}}'
     ;;
   walletbalance)
     printf '{{"total_balance":"100000","confirmed_balance":"100000","unconfirmed_balance":"0"}}'
@@ -409,8 +480,28 @@ case "$1" in
   sendcoins)
     printf '{{"txid":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}'
     ;;
+  estimatefee)
+    printf '{{"fee_sat":"283","feerate_sat_per_byte":"2","sat_per_vbyte":"2"}}'
+    ;;
+  decodepayreq)
+    printf '{{"num_msat":"1000000","timestamp":"1700000000","expiry":"3600","payment_hash":"ab"}}'
+    ;;
   payinvoice)
+    case "$*" in
+      *noroute*)
+        printf '{{"status":"FAILED","failure_reason":"FAILURE_REASON_NO_ROUTE"}}'
+        echo "[lncli] FAILED" >&2
+        exit 1
+        ;;
+      *hangup*)
+        echo "[lncli] rpc error: code = Unavailable" >&2
+        exit 1
+        ;;
+    esac
     printf '{{"status":"SUCCEEDED","payment_preimage":"deadbeef","fee_msat":"1000"}}'
+    ;;
+  lookupinvoice)
+    printf '{{"state":"SETTLED","amt_paid_sat":"5000"}}'
     ;;
   addinvoice)
     printf '{{"r_hash":"6e1d","payment_request":"lntbs50u1pexampleinvoice","add_index":"7"}}'
@@ -440,7 +531,6 @@ esac
     os.environ["LNCLI_TLSCERT"] = str(work / "tls.cert")
     os.environ["LNCLI_MACAROON"] = str(work / "admin.macaroon")
     os.environ["LNCLI_RPCSERVER"] = "fake:10009"
-    os.environ["LNCLI_NETWORK"] = "signet"
     os.environ["LNCLI_TIMEOUT_S"] = "1.0"
 
     try:
@@ -455,25 +545,45 @@ esac
         cbal = channelbalance()
         assert cbal["local_balance"]["sat"] == "50000", cbal
 
-        # Send returns the txid; argv had --addr= and --amt= flags.
+        # Ready only on the configured network, and for Lightning only
+        # with a channel.
+        assert not_ready(channels=False) is None
+        assert "channel" in not_ready(channels=True)
+        os.environ["SPACER_NETWORK"] = "mainnet"
+        assert "signet" in not_ready(channels=False)
+        del os.environ["SPACER_NETWORK"]
+
+        # The fee, and then a send at exactly that rate.
         good_addr = "tb1qexampleaddressexampleaddressexample0"
         good_amt = 50000
-        txid = sendcoins(good_addr, good_amt)
+        assert estimatefee(good_addr, good_amt) == (283, 2)
+        txid = sendcoins(good_addr, good_amt, 2, "handle1")
         assert txid == "0123456789abcdef" * 4, txid
+        assert "--sat_per_vbyte=2 --label=handle1" in argv_log.read_text()
 
-        # Pay invoice surfaces the JSON dict; status is preserved.
-        pay = payinvoice("lntb1pexampleinvoice")
+        # Pay invoice surfaces the JSON dict; status is preserved, also
+        # when lncli exits non-zero because the payment failed.
+        assert decodepayreq("lntb1pexampleinvoice")["num_msat"] == "1000000"
+        pay = payinvoice("lntb1pexampleinvoice", 10)
         assert pay["status"] == "SUCCEEDED", pay
         assert pay["payment_preimage"] == "deadbeef", pay
+        assert "--fee_limit=10 --timeout=1s" in argv_log.read_text()
+        assert payinvoice("lntb1pnoroute", 10)["status"] == "FAILED"
+        # No status at all: the caller must not take that for a failure.
+        try:
+            payinvoice("lntb1phangup", 10)
+            raise AssertionError("no answer must raise")
+        except LndError as e:
+            assert "Unavailable" in str(e), e
 
-        # addinvoice returns just the bolt11 payment_request (the defund
-        # melt target); r_hash / add_index stay inside lnd. The --amt
-        # flag carries the integer sat amount.
-        pr = addinvoice(5000, memo="defund")
-        assert pr == "lntbs50u1pexampleinvoice", pr
+        # An invoice of our own, and whether it was paid. The mint reads
+        # the invoice: it must not carry a note.
+        invoice = addinvoice(5000)
+        assert invoice == ("lntbs50u1pexampleinvoice", "6e1d"), invoice
+        assert lookupinvoice("6e1d")["state"] == "SETTLED"
         argv = argv_log.read_text()
-        assert "addinvoice" in argv and "--amt=5000" in argv, argv
-        assert "--memo=defund" in argv, argv
+        assert "addinvoice --amt=5000 --private" in argv, argv
+        assert "memo" not in argv, argv
 
         # Open channel: --private must be passed by default.
         chan = openchannel("02deadbeef", 100000)
@@ -533,7 +643,7 @@ esac
         os.environ["LNCLI_BIN"] = str(fake2)
         raised = False
         try:
-            sendcoins(good_addr, good_amt)
+            sendcoins(good_addr, good_amt, 2, "handle1")
         except LndError as e:
             raised = "unexpected sendcoins output" in str(e)
         assert raised, "malformed txid output must raise"

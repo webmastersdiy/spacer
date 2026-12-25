@@ -80,13 +80,13 @@ from pathlib import Path
 import audit
 import state
 
-# Deployment defaults mirror bitcoin.py / lnd.py: absolute paths under
-# the user's home so the arbiter does not depend on the caller's CWD,
+# Deployment defaults mirror bitcoin.py / lnd.py: next to src/, and
 # env-overridable so the test harness can point elsewhere. The wallet
 # data dir is the gitignored arbiter/ecash/ runtime subtree (doc 07
 # §3, mirroring lnd/).
-DEFAULT_BIN = Path.home() / "spacer" / "arbiter" / "bin" / "cashu"
-DEFAULT_WALLET_DIR = Path.home() / "spacer" / "arbiter" / "ecash"
+_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BIN = _ROOT / "bin" / "cashu"
+DEFAULT_WALLET_DIR = _ROOT / "ecash"
 
 # Hard cap on cashu wall time. Mint calls are HTTPS round-trips to an
 # external host (unlike the local-IPC daemons), and a melt waits on an
@@ -171,6 +171,7 @@ def _run(*args):
         result = subprocess.run(
             cmd,
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=_timeout_s(),
             check=False,
@@ -296,9 +297,7 @@ def info():
 # cap is the hard bound; the rate cap refines it over time and needs
 # real funding traffic to tune against.
 
-DEFAULT_ALLOWANCE_PATH = (
-    Path.home() / "spacer" / "arbiter" / "config" / "ecash.yaml"
-)
+DEFAULT_ALLOWANCE_PATH = _ROOT / "config" / "ecash.yaml"
 
 _ALLOWANCE_KEY = "ecash_allowance_sats"
 
@@ -321,7 +320,7 @@ def allowance_sats():
         return 0
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as e:
+    except (OSError, ValueError) as e:
         audit.record("ecash_allowance_read_error", {"reason": str(e)})
         return 0
     for raw in text.splitlines():
@@ -351,12 +350,16 @@ def allowance_sats():
     return 0
 
 
-# Outstanding-float ledger. Append-only rows, one per successful fund
-# or defund execution, written by the timing-layer executor when it
-# lands. outstanding = sum(fund) - sum(defund) is the upper bound on
+# Outstanding-float ledger. Append-only rows, written by the
+# timing-layer executor. Outstanding is the upper bound on
 # operator-funded value still in AI hands, maintained entirely from
 # gateway-visible events (doc 07 §8: AI-direct spends are invisible
 # by design; the ledger bounds operator loss, not AI wealth).
+#
+# A fund row is written right BEFORE the mint is paid. If the mint
+# never delivers, or the power goes out, the sats stay counted, because
+# they are gone. Only when our node reports that it paid nothing does
+# a defund row with the same handle take the fund row back.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS ecash_ledger (
     id          INTEGER PRIMARY KEY,
@@ -370,31 +373,34 @@ state.register_schema(_SCHEMA)
 
 
 def outstanding_sats():
-    """Return the outstanding float: total funded minus total
-    successfully defunded, floored at 0.
+    """Return the outstanding float: funded minus defunded, and never
+    below 0 at any point on the way.
 
-    The floor matters for the gate: a ledger anomaly where defunds
-    exceed funds (e.g., tokens received from third parties and then
-    defunded through us) must not create negative outstanding and
-    thereby widen the funding headroom past the allowance."""
+    The floor matters for the gate: tokens can come from third parties
+    and be defunded through us. Such a surplus must not count as credit
+    for later funding, or it would widen the headroom past the
+    allowance."""
     with state.connect() as conn:
-        row = conn.execute(
-            "SELECT COALESCE(SUM(CASE direction WHEN 'fund' THEN amount_sats "
-            "ELSE -amount_sats END), 0) FROM ecash_ledger"
-        ).fetchone()
-    return max(0, int(row[0]))
+        rows = conn.execute(
+            "SELECT direction, amount_sats FROM ecash_ledger ORDER BY id"
+        ).fetchall()
+    total = 0
+    for direction, amount in rows:
+        total = max(0, total + (amount if direction == "fund" else -amount))
+    return total
 
 
 def record_funded(handle, amount_sats):
-    """Record a successful fund execution. Executor-side: called after
-    the mint flow completes and the handoff token is deposited.
-    Audit-logs amount and outstanding before/after per doc 07 §8."""
+    """Count a funding. Executor-side: called right before the mint's
+    invoice is paid. Audit-logs amount and outstanding before/after per
+    doc 07 §8."""
     return _record("fund", handle, amount_sats)
 
 
 def record_defunded(handle, amount_sats):
-    """Record a successful defund execution. Executor-side: called
-    after the swap-claim + melt completes."""
+    """Count value that came back. Executor-side: called after the
+    swap-claim + melt completes, or with a funding's own handle when
+    our node reported that the mint was not paid."""
     return _record("defund", handle, amount_sats)
 
 
@@ -610,6 +616,9 @@ esac
         assert record_defunded("h_defund_2", 40000) == 0, (
             "defund surplus must clamp outstanding at 0"
         )
+        assert record_funded("h_fund_3", 1000) == 1000, (
+            "defund surplus must not count as credit for the next fund"
+        )
         raised = False
         try:
             record_funded("h_bad", 0)
@@ -625,7 +634,7 @@ esac
             if line.strip()
         ]
         names = [e["event"] for e in events]
-        assert names.count("ecash_ledger_fund") == 2, names
+        assert names.count("ecash_ledger_fund") == 3, names
         assert names.count("ecash_ledger_defund") == 2, names
         assert "ecash_allowance_parse_error" in names, names
         first_fund = next(

@@ -41,16 +41,18 @@ Stdlib only.
 import json
 import os
 import subprocess
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 
-# Deployment defaults match §9 (repository layout) and the
-# test-harness/scripts/btccli wrapper. Both are env-overridable so
-# the test harness can point at an alternative install layout
-# without editing source. The defaults are absolute paths under the
-# user's home so the arbiter does not depend on the caller's CWD.
-DEFAULT_BIN = Path.home() / "spacer" / "arbiter" / "bin" / "bitcoin-cli"
-DEFAULT_DATADIR = Path.home() / "spacer" / "arbiter" / "bitcoin"
+import network
+
+# Deployment defaults match §9 (repository layout): next to src/,
+# wherever the arbiter is installed. Both are env-overridable so the
+# test harness can point at an alternative install layout without
+# editing source.
+_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BIN = _ROOT / "bin" / "bitcoin-cli"
+DEFAULT_DATADIR = _ROOT / "bitcoin"
 
 # Hard cap on bitcoin-cli wall time. The binary is local IPC against
 # a long-running bitcoind; routine RPCs return in milliseconds. A
@@ -60,6 +62,11 @@ DEFAULT_DATADIR = Path.home() / "spacer" / "arbiter" / "bitcoin"
 # audit-logs the cause. Override via BITCOIN_CLI_TIMEOUT_S for slow
 # IBD scenarios.
 DEFAULT_TIMEOUT_S = 30.0
+
+# Fees are chosen so that a transaction confirms in about an hour.
+FEE_TARGET_BLOCKS = 6
+
+_SATS_PER_BTC = 100_000_000
 
 
 class BitcoinError(Exception):
@@ -106,6 +113,7 @@ def _run(*args):
         result = subprocess.run(
             cmd,
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=_timeout_s(),
             check=False,
@@ -131,10 +139,11 @@ def _run(*args):
 
 def _run_json(*args):
     """Invoke bitcoin-cli and parse stdout as JSON. Most non-trivial
-    RPCs return JSON objects; this is the standard path."""
+    RPCs return JSON objects; this is the standard path. Amounts stay
+    exact: Decimal, never float."""
     out = _run(*args)
     try:
-        return json.loads(out)
+        return json.loads(out, parse_float=Decimal)
     except ValueError:
         raise BitcoinError("bitcoin-cli output was not valid JSON")
 
@@ -151,8 +160,12 @@ def getblockchaininfo():
     return _run_json("getblockchaininfo")
 
 
-def getbalance(minconf=1):
-    """Return the wallet's confirmed balance as a Decimal in BTC.
+def getbalance():
+    """Return the wallet's spendable balance as a Decimal in BTC. The
+    change of our own unconfirmed payments counts, unconfirmed payments
+    from others do not. Without the change, every payment would make the
+    balance drop by the size of the coin that it used, until the next
+    block - and the petitioner would see that.
 
     bitcoin-cli's getbalance prints a JSON-encoded number ("0.001").
     We parse via Decimal rather than float to preserve satoshi
@@ -166,11 +179,53 @@ def getbalance(minconf=1):
     check that the wallet can fund a pending action before it
     becomes due).
     """
-    out = _run("getbalance", "*", str(minconf)).strip()
+    out = _run("getbalance").strip()
     try:
         return Decimal(out)
     except Exception:
         raise BitcoinError(f"could not parse getbalance output: {out!r}")
+
+
+def not_ready():
+    """Why no payment may start right now, or None if one may. Raises
+    BitcoinError if the node does not answer at all."""
+    info = getblockchaininfo()
+    if info.get("chain") not in network.current().node_names:
+        return f"the node is on {info.get('chain')!r}, not {network.current().name}"
+    if info.get("initialblockdownload"):
+        return "the node is still downloading blocks"
+    return None
+
+
+def _btc(amount_sats):
+    """12_345 sats -> "0.00012345", in integer arithmetic. bitcoin-cli
+    takes BTC, and a Python float would lose satoshis."""
+    sats = int(amount_sats)
+    return "{}.{:08d}".format(sats // _SATS_PER_BTC, sats % _SATS_PER_BTC)
+
+
+def estimatefee(address, amount_sats):
+    """What sending amount_sats to address would cost right now:
+    (fee in sats, fee rate in sat/vB). Nothing is sent, signed or
+    reserved. Raises BitcoinError if the wallet cannot pay the amount
+    plus the fee, or if the node has no fee estimate yet.
+
+    walletcreatefundedpsbt also returns a PSBT with our coins in it;
+    only its fee leaves this function."""
+    feerate = _run_json("estimatesmartfee", FEE_TARGET_BLOCKS).get("feerate")
+    if feerate is None:
+        raise BitcoinError("the node has no fee estimate yet")
+    # BTC per 1000 vB -> sat/vB, rounded up to the three decimals that
+    # bitcoin-cli accepts.
+    rate = (feerate * _SATS_PER_BTC / 1000).quantize(Decimal("0.001"), ROUND_CEILING)
+    draft = _run_json(
+        "walletcreatefundedpsbt",
+        "[]",
+        json.dumps([{address: _btc(amount_sats)}]),
+        0,
+        json.dumps({"fee_rate": str(rate)}),
+    )
+    return int(draft["fee"] * _SATS_PER_BTC), rate
 
 
 # State-changing RPCs. These are gated by the recipient address
@@ -179,8 +234,8 @@ def getbalance(minconf=1):
 # reaches this module, so the address arg is always operator-approved
 # by construction (§4.7).
 
-def sendtoaddress(address, amount_btc):
-    """Send amount_btc to address. Returns the txid (64-char hex).
+def sendtoaddress(address, amount_sats, sat_per_vbyte, comment):
+    """Send amount_sats to address. Returns the txid (64-char hex).
 
     bitcoind performs the entire transaction lifecycle internally:
     coin selection from the wallet's UTXO set, change-address
@@ -204,20 +259,23 @@ def sendtoaddress(address, amount_btc):
       gateway's recipient-token resolution against the registry
       and the timing layer's action-delay queue before the
       executor calls into here.
-    - amount_btc is a string in BTC decimal form ("0.001"), or a
-      Decimal. Never pass a Python float: float -> str loses
-      satoshi precision (1 sat = 1e-8 BTC is at the edge of
-      float64) so a 1-sat dust attack could be triggered by an
-      otherwise-correct caller.
+    - amount_sats is an integer number of satoshis.
+    - sat_per_vbyte is the rate estimatefee() returned, after the
+      caller checked its fee. Without it the wallet would pick a rate
+      of its own, up to 0.1 BTC per transaction.
+    - comment stays in our own wallet. `bitcoin-cli listtransactions`
+      shows it, so a send whose answer got lost can be found again.
 
-    On any failure (RPC error, wallet locked, insufficient funds,
-    malformed address, network not synced) bitcoin-cli exits
-    non-zero and this function raises BitcoinError. The caller
-    treats the raise as the action having failed; whatever audit
-    log entry the caller wrote on submit is paired with a
-    decision_action_failed entry at the dispatch layer.
+    BitcoinError does not prove that nothing was sent: the answer can
+    get lost after the broadcast. The caller must not send again.
     """
-    txid = _run("sendtoaddress", str(address), str(amount_btc)).strip()
+    txid = _run(
+        "-named", "sendtoaddress",
+        f"address={address}",
+        f"amount={_btc(amount_sats)}",
+        f"fee_rate={sat_per_vbyte}",
+        f"comment={comment}",
+    ).strip()
     # Defense-in-depth shape check: bitcoin-cli should print exactly
     # the txid (64 lowercase hex chars). Any deviation means we got
     # a different output and a downstream caller would mis-audit.
@@ -270,7 +328,13 @@ case "$1" in
   getbalance)
     printf '0.00100000'
     ;;
-  sendtoaddress)
+  estimatesmartfee)
+    printf '{{"feerate":0.00002001,"blocks":6}}'
+    ;;
+  walletcreatefundedpsbt)
+    printf '{{"psbt":"cHNidP8BA","fee":0.00000283,"changepos":1}}'
+    ;;
+  -named)
     printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     ;;
   gettransaction)
@@ -315,11 +379,24 @@ esac
         assert bal == Decimal("0.00100000"), bal
         assert isinstance(bal, Decimal)
 
-        # Send returns the txid; argv had address and amount in order.
+        # Amounts are exact decimal strings, never floats.
+        assert _btc(12_345) == "0.00012345"
+        assert _btc(250_000_001) == "2.50000001"
+
+        # The fee, in sats, and the rate that it was computed with.
         good_addr = "tb1qexampleaddressexampleaddressexample0"
-        good_amt = "0.0005"
-        txid = sendtoaddress(good_addr, good_amt)
+        fee_sats, rate = estimatefee(good_addr, 50_000)
+        assert (fee_sats, str(rate)) == (283, "2.001"), (fee_sats, rate)
+
+        # Send returns the txid; the argv check is at the end.
+        txid = sendtoaddress(good_addr, 50_000, rate, "handle1")
         assert txid == "0123456789abcdef" * 4, txid
+
+        # Ready only on the configured network.
+        assert not_ready() is None
+        os.environ["SPACER_NETWORK"] = "mainnet"
+        assert "signet" in not_ready()
+        del os.environ["SPACER_NETWORK"]
 
         # Inspect a known-good txid round-trip.
         tx = gettransaction(txid)
@@ -360,7 +437,7 @@ esac
             "#!/bin/sh\n"
             "case \"$1\" in -datadir=*) shift;; esac\n"
             "case \"$1\" in\n"
-            "  sendtoaddress) printf 'not_a_real_txid';;\n"
+            "  -named) printf 'not_a_real_txid';;\n"
             "  *) exit 64;;\n"
             "esac\n"
         )
@@ -368,7 +445,7 @@ esac
         os.environ["BITCOIN_CLI_BIN"] = str(fake2)
         raised = False
         try:
-            sendtoaddress(good_addr, good_amt)
+            sendtoaddress(good_addr, 50_000, rate, "handle1")
         except BitcoinError as e:
             raised = "unexpected sendtoaddress output" in str(e)
         assert raised, "malformed txid output must raise"
@@ -398,8 +475,11 @@ esac
         argv = argv_log.read_text()
         assert "-datadir=" in argv, argv
         assert "getblockchaininfo" in argv, argv
-        # sendtoaddress argv line: "-datadir=<dir> sendtoaddress <addr> <amt>"
-        assert f"sendtoaddress {good_addr} {good_amt}" in argv, argv
+        assert (
+            f"-named sendtoaddress address={good_addr} amount=0.00050000 fee_rate=2.001"
+            in argv
+        ), argv
+        assert f'[{{"{good_addr}": "0.00050000"}}] 0 {{"fee_rate": "2.001"}}' in argv, argv
 
         print(f"OK: bitcoin-cli wrapper round-trips at {work}")
     finally:

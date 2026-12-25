@@ -66,12 +66,17 @@ LOSS_BOUND = 900        # sats; per-cycle conservation alarm threshold
 sys.path.insert(0, str(REPO / "arbiter" / "src"))
 from executor import (  # noqa: E402
     _melt_fee_reserve,
-    _melt_settled,
     _parse_mint_quote,
     _parse_token,
 )
 
 _BALANCE_RE = re.compile(r"Balance:\s*(\d+)\s*sat", re.IGNORECASE)
+
+
+def _melt_settled(stdout):
+    """True iff the wallet says that a melt was paid; it exits 0 for a
+    pending one, too."""
+    return bool(re.search(r"invoice paid|preimage", stdout or "", re.IGNORECASE))
 
 
 class StepError(Exception):
@@ -120,7 +125,7 @@ def arbiter_env():
         "LNCLI_RPCSERVER": "first-test.u.voltageapp.io:10009",
         "LNCLI_TLSCERT": str(RUNTIME / "lnd" / "tls.cert"),
         "LNCLI_MACAROON": str(RUNTIME / "lnd" / "admin.macaroon"),
-        "LNCLI_NETWORK": "signet",
+        "SPACER_NETWORK": "signet",
         "LNCLI_TIMEOUT_S": "120",
     }
 

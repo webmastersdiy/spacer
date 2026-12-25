@@ -125,6 +125,7 @@ def _refuse_mode_records(mode, op, payload):
             # handle, so the poll floor does not throttle it.
             for _h, _res, _kind in timing.due_results(now=time.time() + 60.0):
                 results.deposit(_h, _res, kind=_kind)
+                timing.drop_result(_h)
             poll_resp = post({"op": "poll", "handle": resp.get("handle")})
         finally:
             server.shutdown()
