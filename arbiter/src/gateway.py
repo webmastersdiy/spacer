@@ -63,8 +63,10 @@ refreshed read path still refuse synchronously: those are not
 state-changing gate decisions and leak no policy the petitioner does
 not already hold.
 
-Every branch audit-logs at each decision point, and the response is
-latency-normalized regardless of which branch fired. There are no
+Every branch audit-logs at each decision point, and every response
+leaves through _reply(): its record is on disk first, then it waits for
+the next latency step, and it carries nothing but the JSON body. An
+error inside the arbiter looks like a refusal (_decide). There are no
 other entry points to the arbiter from the network: bitcoind, LND,
 the audit log, local state, and the timing layer all sit behind this
 module.
@@ -72,23 +74,19 @@ module.
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md
 §4.1, §4.7, §6.
 
-Several mechanisms are placeholders pending open design questions or
-later beads:
-- numeric banding and aggregate-by-default: blocked on sp-77lxs.4
-  (band-edge randomization).
-- inbound pseudonymize (recipient_token -> real address): wired up
-  by sp-77lxs.13 (recipient address registry).
-- dispatch into arbiter internals (timing layer, bitcoind/LND access):
-  wired up by sp-77lxs.10/11/12.
-- result-poll endpoint: wired up by sp-77lxs.14 (result registry).
-
-The placeholders are kept as their own named functions so a non-AI
-reviewer can confirm at a glance which mechanisms are present in
-structure and which are wired in behavior.
+Two mechanisms are placeholders: numeric banding and
+aggregate-by-default (blocked on sp-77lxs.4, band-edge randomization),
+and the HITL queue (_hitl_park). They are kept as their own named
+functions so a non-AI reviewer can confirm at a glance which mechanisms
+are present in structure and which are wired in behavior.
 """
+import io
+import ipaddress
 import json
+import math
 import os
 import secrets
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -116,32 +114,59 @@ import timing
 # the petitioner reaches it through a transport (Tor hidden service,
 # ssh tunnel, mTLS reverse proxy) that is configured outside this
 # codebase. Binding a non-loopback interface from inside this module
-# would be a bypass path past the deployment-time transport choice.
+# would be a bypass path past the deployment-time transport choice, so
+# make_server() refuses to.
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8420
 
-# Latency normalization target. Every response takes at least this many
-# seconds wall-clock from request receipt to response send. Defeats
+# Latency normalization step. A response leaves one step after its
+# request has arrived, or two, or three: always on a whole step. Defeats
 # per-response timing fingerprints (hop count, IBD state, wallet vs.
 # non-wallet) per the latency-normalization mitigation. The number is
-# a placeholder; the production target is set by the deployment based
-# on observed worst-case backend latency.
+# a placeholder; the deployment sets it (ARBITER_LATENCY_S) so that one
+# step is nearly always enough, see the latency_normalized records.
 DEFAULT_LATENCY_TARGET_S = 0.250
 
-# Hard cap on inbound request size. Defense-in-depth against memory
-# exhaustion probes and runaway deserialization. The protocol shape is
-# small (one JSON object per call), so 64 KiB is generous - including
-# for defund_ecash, whose request body carries a serialized V4 cashuB
-# token (doc 07 §3 build note): a petty-cash float's token is a few
-# hundred bytes to a few KiB, comfortably inside the cap.
-MAX_REQUEST_BYTES = 65536
+# A request has this long to arrive, in total. Requests are answered one
+# at a time, so a client that stalls holds up everybody else.
+REQUEST_TIME_S = 10.0
 
-# Refusal response shape. A single uniform body for every refusal so
-# the response itself does not leak which step refused (parse failure,
-# registry miss, HITL park on unknown op, etc. all look identical to
-# the petitioner). The audit log differentiates the cause for the
-# operator.
-_REFUSED_BODY = json.dumps({"status": "refused"}, separators=(",", ":")).encode("utf-8")
+# Hard cap on inbound request size. Defense-in-depth against memory
+# exhaustion probes and runaway deserialization. The big one is for
+# defund_ecash, whose request body carries a serialized V4 cashuB
+# token (doc 07 §3 build note): a petty-cash float's token is a few
+# hundred bytes to a few KiB. Every other request is far smaller, and
+# it is copied into the audit log whole.
+MAX_REQUEST_BYTES = 65536
+MAX_PLAIN_REQUEST_BYTES = 2048
+
+# A single uniform body for every refusal so the response itself does
+# not leak which step refused (parse failure, a read without a snapshot,
+# etc. all look identical to the petitioner). The audit log
+# differentiates the cause for the operator.
+_REFUSED = {"status": "refused"}
+_NOT_YET = {"status": "not_yet"}
+
+
+class _RequestBytes(io.RawIOBase):
+    """What the client sends, for REQUEST_TIME_S. The limit is for the
+    whole request, not for each read: a byte now and then must not keep
+    the connection alive."""
+
+    def __init__(self, connection):
+        super().__init__()
+        self._connection = connection
+        self._deadline = time.monotonic() + REQUEST_TIME_S
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the request did not arrive in time")
+        self._connection.settimeout(left)
+        return self._connection.recv_into(buffer)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -152,14 +177,15 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    # The base class calls this for one thing only: the request did not
+    # arrive in time. The connection is closed without an answer.
+    def log_error(self, fmt, *args):
+        audit.record("decision_refuse", {"reason": "request_timeout"})
+
     def setup(self):
-        # setup() is called once per request, before handle(), with
-        # self.server already wired up. Stamp the latency-normalization
-        # deadline at this earliest point so every response path
-        # (request pipeline, protocol-error refusal, etc.) honors the
-        # same floor relative to the request start.
         super().setup()
-        self._latency_deadline = time.monotonic() + self.server.latency_target
+        self.rfile.close()
+        self.rfile = io.BufferedReader(_RequestBytes(self.connection))
 
     # Route every HTTP method through process_request. __getattr__
     # only fires when normal attribute lookup fails (i.e., the parent
@@ -181,57 +207,80 @@ class _Handler(BaseHTTPRequestHandler):
     # non-200 status, which would leak both the status code and the
     # failure mode. Override to emit the same uniform refusal body the
     # request pipeline uses, so a malformed HTTP frame is petitioner-
-    # visibly indistinguishable from a refused JSON request. Close the
-    # connection afterward: the input stream's framing is by definition
-    # uncertain after a parse failure, so reusing the connection is
-    # unsafe.
+    # visibly indistinguishable from a refused JSON request.
     def send_error(self, code, message=None, explain=None):
-        try:
-            _hold_response(self, self._latency_deadline)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(_REFUSED_BODY)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(_REFUSED_BODY)
-            audit.record("disclosure", {"body": {"status": "refused"}})
-        except Exception:
-            # If the connection is already broken there is nothing to
-            # write; swallow the secondary failure rather than emit a
-            # different error code.
-            pass
-        self.close_connection = True
-        audit.record("decision_refuse", {"reason": "protocol_error", "code": code})
+        _reply(self, _refuse("protocol_error", code=code), time.monotonic())
+
+
+class _Server(HTTPServer):
+    # The default prints a traceback to stderr. That fails when the
+    # terminal is gone, and the failure would end the arbiter.
+    def handle_error(self, request, client_address):
+        _record_error("connection", sys.exc_info()[1])
 
 
 def process_request(handler):
-    """Run one petitioner request through the gateway pipeline.
-
-    The pipeline is fixed; each step is a separate function so a
-    reviewer can audit them in isolation. On any error or refusal the
-    response collapses to a single uniform shape so the response itself
-    does not leak which step refused. The audit log differentiates.
-    """
-    # The latency-normalization deadline was stamped in _Handler.setup()
-    # so it covers every response path, including the protocol-error
-    # path that runs before this function ever fires.
-    deadline = handler._latency_deadline
-
+    """Run one petitioner request through the gateway pipeline: read,
+    parse, decide, reply. Each step is a separate function so a
+    reviewer can audit them in isolation."""
     raw = _read_body(handler)
-    request = _parse_request(raw)
-    if request is None:
-        audit.record("decision_refuse", {"reason": "parse_failure"})
-        _respond_refused(handler, deadline)
-        return
+    arrived = time.monotonic()
+    if "Origin" in handler.headers:
+        # A web page, open in any browser on this machine or on the
+        # petitioner's end of the tunnel, can send requests here, too.
+        # Browsers admit it in this header; petcli never sends it.
+        response = _refuse("browser")
+    else:
+        request = _parse_request(raw)
+        response = _decide(request) if request else _refuse("parse_failure")
+    _reply(handler, response, arrived)
 
-    op = request.get("op")
-    # Record the full request, not just the op. Everything the
-    # petitioner sends is by definition petitioner-known (the AI chose
-    # it), so the complete request - amount, recipient_token, poll
-    # handle, defund token - is safe to surface in the operator
-    # console's petitioner-known (left) column and is useful forensic
-    # detail in the audit log. It is bounded by MAX_REQUEST_BYTES.
-    audit.record("request_received", request)
+
+def _refuse(reason, **details):
+    audit.hold()
+    audit.record("decision_refuse", {"reason": reason, **details})
+    return _REFUSED
+
+
+def _decide(request):
+    """The response to a well-formed request, also when something breaks
+    on the way (a config file that cannot be read, a full disk). An
+    error must not look different from an ordinary answer, or its timing
+    would tell what the operator is doing."""
+    op = request["op"]
+    try:
+        # On disk before anything is done about it. The full request, not
+        # just the op. Everything the petitioner sends is by definition
+        # petitioner-known (the AI chose it), so the complete request -
+        # amount, recipient_token, poll handle, defund token - is safe to
+        # surface in the operator console's petitioner-known (left) column
+        # and is useful forensic detail in the audit log.
+        audit.record("request_received", request)
+        audit.hold()
+        return _route(request)
+    except Exception as e:
+        _record_error(op, e)
+    if op == "poll":
+        return _NOT_YET
+    if op in _ONCHAIN_READ_OPS | _ADVANCED_READ_OPS:
+        return _REFUSED
+    try:
+        return _defer_rejection_and_ack(op)
+    except Exception as e:
+        _record_error(op, e)
+        return _REFUSED
+
+
+def _record_error(where, error):
+    try:
+        audit.record("gateway_error", {"where": where, "error": repr(error)[:300]})
+    except OSError as e:
+        audit.complain(f"{e} (while reporting on {where}: {error!r})")
+
+
+def _route(request):
+    """Send the request down the branch for its op. Returns the response."""
+    op = request["op"]
 
     # Read-only result poll (§4.8). The poll path is the only
     # petitioner-reachable read into arbiter state and is structurally
@@ -245,12 +294,10 @@ def process_request(handler):
     #   responses; the result registry's payload was already filtered
     #   at deposit time per §4.8 ("the privacy gateway writes the
     #   filtered, banded, tokenized result into the registry").
-    # - The 10-min poll floor and idempotent retrieval are enforced
+    # - The poll floor and repeated retrieval are enforced
     #   inside results.poll(); this fast-path just routes the call.
-    # Latency normalization still applies via the deadline stamp.
     if op == "poll":
-        _handle_poll(handler, request, deadline)
-        return
+        return _handle_poll(request)
 
     # Known read ops serve from the read snapshot (doc 15). No
     # recipient_token, no destination universe to resolve against, and
@@ -266,14 +313,12 @@ def process_request(handler):
         response = _dispatch(request)
         if response is None:
             audit.record("decision_refuse_snapshot_unavailable", {"op": op})
-            _respond_refused(handler, deadline)
-            return
+            return _REFUSED
         response = _hide_secrets(response)
         response = _band_outbound(response)
         response = _aggregate_outbound(response)
         audit.record("decision_allow", {"op": op})
-        _respond_ok(handler, response, deadline)
-        return
+        return response
 
     # Known write ops are gated three ways. First the amount gate
     # (denominations, doc 12 G2) - the HOW-MUCH gate - refuses any
@@ -302,34 +347,23 @@ def process_request(handler):
                 "decision_refuse_denomination",
                 {"op": op, "requested_sats": amount},
             )
-            _defer_rejection_and_ack(handler, op, deadline)
-            return
+            return _defer_rejection_and_ack(op)
         resolved = _pseudonymize_inbound(request)
         if resolved is None:
             audit.record("decision_refuse_registry", {"op": op})
-            _defer_rejection_and_ack(handler, op, deadline)
-            return
-        if not standing_approvals.matches(
-            op,
-            request.get("recipient_token"),
-            _request_amount_sats(request),
-        ):
+            return _defer_rejection_and_ack(op)
+        if not standing_approvals.matches(op, resolved["recipient_token"], amount):
             audit.record(
                 "decision_defer_hitl",
                 {"op": op, "reason": "no_standing_approval"},
             )
             _hitl_park(request)
-            _defer_rejection_and_ack(handler, op, deadline)
-            return
-        # Both gates passed. Enqueue on the timing layer and acknowledge
+            return _defer_rejection_and_ack(op)
+        # All gates passed. Enqueue on the timing layer and acknowledge
         # with an opaque handle; the executor (executor.py) drains the
         # due action against the real backend (bitcoind / LND) and the
         # result registry surfaces the outcome on the petitioner's poll.
-        # No synchronous dispatch, no not_implemented stub.
-        _enqueue_write_and_ack(
-            handler, op, _registry_write_params(op, resolved), deadline
-        )
-        return
+        return _enqueue_write_and_ack(op, _registry_write_params(resolved, amount))
 
     # eCash write op in ecash mode (doc 07 §3). No recipient_token -
     # the destination is structurally the operator-pinned mint - so
@@ -338,8 +372,7 @@ def process_request(handler):
     # mode this set is empty and the same ops land in the extension
     # gate below.
     if op in _known_ecash_write_ops():
-        _handle_ecash_write(handler, request, deadline)
-        return
+        return _handle_ecash_write(request)
 
     # Extension op while its extension is disabled: a Lightning or
     # eCash op in onchain (default) mode, or an eCash op in
@@ -367,10 +400,8 @@ def process_request(handler):
         # handle to hand back, and the read-path probing model is doc 15's
         # concern, not this gate's.
         if op in _ADVANCED_READ_OPS:
-            _respond_refused(handler, deadline)
-        else:
-            _defer_rejection_and_ack(handler, op, deadline)
-        return
+            return _REFUSED
+        return _defer_rejection_and_ack(op)
 
     # Unknown op. Park in the HITL queue, then defer the refusal through
     # the result registry so an unrecognized op is petitioner-
@@ -381,7 +412,7 @@ def process_request(handler):
     # skeleton) the deferred outcome is the uniform refusal.
     audit.record("decision_defer_hitl", {"op": op})
     _hitl_park(request)
-    _defer_rejection_and_ack(handler, op, deadline)
+    return _defer_rejection_and_ack(op)
 
 
 def _read_body(handler):
@@ -412,13 +443,17 @@ def _parse_request(raw):
         obj = json.loads(raw.decode("utf-8"))
     except Exception:
         return None
-    # Strict shape: a JSON object with a string `op` field. Any other
-    # shape is refused at the boundary; this is the only deserialization
-    # the gateway performs on petitioner input (§4.1: no untrusted
-    # deserialization beyond what the protocol strictly requires).
-    if not isinstance(obj, dict):
+    # Strict shape: a JSON object with a string `op` field, and nothing
+    # in it but strings and whole numbers (true, 1.0 and NaN are not).
+    # Any other shape is refused at the boundary; this is the only
+    # deserialization the gateway performs on petitioner input (§4.1: no
+    # untrusted deserialization beyond what the protocol strictly
+    # requires).
+    if not isinstance(obj, dict) or not isinstance(obj.get("op"), str):
         return None
-    if not isinstance(obj.get("op"), str):
+    if any(type(value) not in (str, int) for value in obj.values()):
+        return None
+    if len(raw) > MAX_PLAIN_REQUEST_BYTES and obj["op"] != "defund_ecash":
         return None
     return obj
 
@@ -581,10 +616,10 @@ def _pseudonymize_inbound(request):
 
     Called only on known write ops, where a recipient_token is
     mandatory by contract. Returns the request dict rewritten to
-    carry both `recipient_address` (for dispatch) and the original
-    `recipient_token` (so the dispatch layer can call
-    registry.consume() after a successful send). On any non-`ok`
-    lookup outcome (missing field, unknown token, bad checksum,
+    carry both `recipient_address` (for dispatch) and the
+    `recipient_token` the way the registry writes it (a request may
+    spell it in lower case, a standing approval does not). On any
+    non-`ok` lookup outcome (missing field, unknown token, bad checksum,
     expired, used, anomalous, wrong type) returns None so the caller
     defers the refusal through the result registry
     (_defer_rejection_and_ack) and audit-logs decision_refuse_registry.
@@ -598,29 +633,29 @@ def _pseudonymize_inbound(request):
     breaking the submission-to-response timing channel.
     """
     token = request.get("recipient_token")
-    if token is None:
+    if not isinstance(token, str):
         return None
     status, real, _fmt = registry.lookup(token)
     if status != "ok":
         return None
     out = dict(request)
     out["recipient_address"] = real
+    out["recipient_token"] = registry.normalize_token(token)
     return out
 
 
-def _handle_poll(handler, request, deadline):
-    """Route a result-registry poll (§4.8) to results.poll() and emit
+def _handle_poll(request):
+    """Route a result-registry poll (§4.8) to results.poll() and return
     the binary-state response.
 
     Petitioner-visible response shape:
-      {"status": "result", "result": <payload>}  - first successful
-                                                    retrieval; the
-                                                    deposited payload
-                                                    is returned verbatim.
+      {"status": "result", "result": <payload>}  - the deposited payload
+                                                    verbatim, also when
+                                                    asked again.
       {"status": "not_yet"}                       - every other case
                                                     (floor throttle,
                                                     unknown handle,
-                                                    already consumed,
+                                                    retrieved long ago,
                                                     bad input).
 
     The "result" / "not_yet" pair is the §4.8 binary state; there is
@@ -639,15 +674,12 @@ def _handle_poll(handler, request, deadline):
         # Wire-indistinguishable from a floor throttle / unknown
         # handle; uniform "not_yet" body, latency-normalized.
         audit.record("decision_poll_bad_input", {"op": "poll"})
-        _respond_ok(handler, {"status": "not_yet"}, deadline)
-        return
+        return _NOT_YET
     status, payload, _kind = results.poll(handle)
-    if status == "result":
-        response = {"status": "result", "result": payload}
-    else:
-        response = {"status": "not_yet"}
     audit.record("decision_allow", {"op": "poll"})
-    _respond_ok(handler, response, deadline)
+    if status == "result":
+        return {"status": "result", "result": payload}
+    return _NOT_YET
 
 
 def _new_handle():
@@ -656,8 +688,9 @@ def _new_handle():
     result registry with it later (doc 05 §3, §4.8). Unpredictable by
     construction: the handle is the petitioner-binding identifier, so a
     guessable one would let another party probe for someone else's
-    result (§4.8 caveat)."""
-    return secrets.token_urlsafe(16)
+    result (§4.8 caveat). Hex, because a handle that starts with "-"
+    would be an option on petcli's command line."""
+    return secrets.token_hex(16)
 
 
 def _ecash_action_params(op, request):
@@ -670,25 +703,24 @@ def _ecash_action_params(op, request):
     return {"token": request.get("token")}
 
 
-def _registry_write_params(op, resolved):
+def _registry_write_params(resolved, amount):
     """The minimal params the executor needs for a registry-gated write
     (manage_bitcoin / manage_lightning). Both carry the registry-resolved
     real destination - a Bitcoin address for manage_bitcoin, a bolt11 for
     manage_lightning (_pseudonymize_inbound wrote it into
-    recipient_address) - the AI's declared amount in sats
-    (informational for manage_lightning, whose bolt11 carries its own
-    amount), and the original recipient_token so the executor can flip
-    the registry entry used after a successful send (one-time-use,
-    §4.7). Only what the action requires reaches the timing queue, not
-    the whole request."""
+    recipient_address) - the AI's declared amount in sats (the most a
+    bolt11 may cost), and the recipient_token so the executor can flip
+    the registry entry used before it sends (one-time-use, §4.7). Only
+    what the action requires reaches the timing queue, not the whole
+    request."""
     return {
-        "recipient_address": resolved.get("recipient_address"),
-        "recipient_token": resolved.get("recipient_token"),
-        "amount_sats": _request_amount_sats(resolved),
+        "recipient_address": resolved["recipient_address"],
+        "recipient_token": resolved["recipient_token"],
+        "amount_sats": amount,
     }
 
 
-def _enqueue_write_and_ack(handler, op, params, deadline):
+def _enqueue_write_and_ack(op, params):
     """Hand a gate-passed write to the timing layer and acknowledge it -
     the single tail every write op shares (doc 05 §3, §4.6).
 
@@ -719,8 +751,7 @@ def _enqueue_write_and_ack(handler, op, params, deadline):
         ready_at = timing.enqueue_action(handle, op, params)
     except NotImplementedError:
         audit.record("decision_refuse_timing_unavailable", {"op": op})
-        _respond_refused(handler, deadline)
-        return
+        return _REFUSED
     audit.record("decision_allow", {"op": op})
     audit.record(
         "action_enqueued",
@@ -731,7 +762,7 @@ def _enqueue_write_and_ack(handler, op, params, deadline):
             "hold_s": round(ready_at - time.time(), 3),
         },
     )
-    _respond_ok(handler, {"status": "received", "handle": handle}, deadline)
+    return {"status": "received", "handle": handle}
 
 
 # Uniform deferred-rejection payload. A gate-refused state-changing call
@@ -742,12 +773,12 @@ def _enqueue_write_and_ack(handler, op, params, deadline):
 # from a genuine execution failure - and it is uniform across every gate
 # (denomination, registry, standing approval, allowance, mode,
 # unknown op), so the deferred outcome never leaks WHICH gate refused,
-# the same non-leak the synchronous _REFUSED_BODY gives at submit. Treated
+# the same non-leak the synchronous _REFUSED gives at submit. Treated
 # as immutable (only ever handed to json.dumps in the timing layer).
 _REJECTION_PAYLOAD = {"status": "failed"}
 
 
-def _defer_rejection_and_ack(handler, op, deadline):
+def _defer_rejection_and_ack(op):
     """Defer a gate refusal through the result registry and acknowledge
     it with the SAME {"status": "received", "handle": ...} shape a
     gate-passed write returns (§4.7, §4.8; GLOSSARY 'Recipient address
@@ -756,7 +787,7 @@ def _defer_rejection_and_ack(handler, op, deadline):
     The point: a petitioner cannot tell at submit time - by response
     content OR by response timing - whether a state-changing call passed
     its gates or was refused. Both paths mint an opaque handle and return
-    the received-ack, latency-normalized to the same deadline. The refusal
+    the received-ack, latency-normalized to the same step. The refusal
     surfaces only later, on the petitioner's poll, after the
     rejection-delivery window elapses (timing.py's rejection band, a
     randomized 1h ± 30min in production, §4.7), when the executor's result
@@ -787,8 +818,7 @@ def _defer_rejection_and_ack(handler, op, deadline):
         )
     except NotImplementedError:
         audit.record("decision_refuse_timing_unavailable", {"op": op})
-        _respond_refused(handler, deadline)
-        return
+        return _REFUSED
     audit.record(
         "decision_defer_rejection",
         {
@@ -798,10 +828,10 @@ def _defer_rejection_and_ack(handler, op, deadline):
             "hold_s": round(ready_at - time.time(), 3),
         },
     )
-    _respond_ok(handler, {"status": "received", "handle": handle}, deadline)
+    return {"status": "received", "handle": handle}
 
 
-def _handle_ecash_write(handler, request, deadline):
+def _handle_ecash_write(request):
     """Run an eCash write (fund_ecash / defund_ecash) through its
     gate pipeline (doc 07 §3, §8). Only reachable in ecash mode.
 
@@ -848,8 +878,7 @@ def _handle_ecash_write(handler, request, deadline):
                 "decision_refuse_denomination",
                 {"op": op, "requested_sats": amount},
             )
-            _defer_rejection_and_ack(handler, op, deadline)
-            return
+            return _defer_rejection_and_ack(op)
         ecash = _ecash()
         outstanding = ecash.outstanding_sats()
         allowance = ecash.allowance_sats()
@@ -873,22 +902,18 @@ def _handle_ecash_write(handler, request, deadline):
                     "allowance_sats": allowance,
                 },
             )
-            _defer_rejection_and_ack(handler, op, deadline)
-            return
+            return _defer_rejection_and_ack(op)
     if not standing_approvals.matches(op, _ECASH_DESTINATION, amount):
         audit.record(
             "decision_defer_hitl",
             {"op": op, "reason": "no_standing_approval"},
         )
         _hitl_park(request)
-        _defer_rejection_and_ack(handler, op, deadline)
-        return
+        return _defer_rejection_and_ack(op)
     # Gates passed: hand the write to the timing layer + executor, which
     # drains it against the pinned mint + our LND (doc 07 §3; doc 05 §3,
     # §4.6, §4.8). Same enqueue-and-acknowledge tail every write shares.
-    _enqueue_write_and_ack(
-        handler, op, _ecash_action_params(op, request), deadline
-    )
+    return _enqueue_write_and_ack(op, _ecash_action_params(op, request))
 
 
 def _dispatch(request):
@@ -980,72 +1005,59 @@ def _aggregate_outbound(response):
     return response
 
 
-def _respond_refused(handler, deadline):
-    """Single uniform refusal. No reason field in the body, no
-    distinguishing status code. Latency-normalized to the request
-    deadline. Records the sent body in the disclosure record (doc 13
-    §3: the petitioner-known column is projected from what actually
-    crossed the gateway; this event is the minimal producer, its
-    formalization tracked by sp-gm4)."""
-    _hold_response(handler, deadline)
-    handler.send_response(200)
-    handler.send_header("Content-Type", "application/json")
-    handler.send_header("Content-Length", str(len(_REFUSED_BODY)))
-    handler.end_headers()
-    handler.wfile.write(_REFUSED_BODY)
-    audit.record("disclosure", {"body": {"status": "refused"}})
+def _reply(handler, response, arrived):
+    """Send one response: the only place where anything goes back to the
+    petitioner.
 
+    Its record is on disk first (doc 13 §3: the petitioner-known column
+    is projected from the disclosure records). If it cannot be written, a
+    balance or a result is not sent; the petitioner can ask again. A
+    refusal, a "not yet" or a handle tells nothing, so it goes out.
 
-def _respond_ok(handler, response, deadline):
-    """Emit a well-formed response. Latency-normalized to the request
-    deadline. Records the sent body verbatim in the disclosure record
-    (doc 13 §3; see _respond_refused)."""
+    Status line, type and length, and no other header: the usual Server
+    and Date would name the software and tell the arbiter's clock."""
+    try:
+        audit.record("disclosure", {"body": response})
+        audit.flush()
+    except OSError as e:
+        audit.complain(e)
+        response = {"ok": _REFUSED, "result": _NOT_YET}.get(response["status"], response)
     body = json.dumps(response, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    _hold_response(handler, deadline)
-    handler.send_response(200)
-    handler.send_header("Content-Type", "application/json")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    handler.wfile.write(body)
-    audit.record("disclosure", {"body": response})
+    latency = _wait_for_the_next_step(arrived, handler.server.latency_target)
+    try:
+        handler.connection.settimeout(REQUEST_TIME_S)
+        handler.send_response_only(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+    except OSError:
+        pass  # the petitioner has hung up
+    handler.close_connection = True
+    try:
+        audit.record("latency_normalized", latency, sync=False)
+    except OSError as e:
+        audit.complain(e)
 
 
-def _hold_response(handler, deadline):
-    """Latency-normalize one response and make the hold operator-visible.
+def _wait_for_the_next_step(arrived, floor_s):
+    """Latency-normalize one response: sleep until a whole number of
+    steps of floor_s has passed since the request arrived. Returns the
+    operator's evidence for the audit log: how long the pipeline worked
+    (work_s) and how long the response was held back (held_s).
 
-    Every response path funnels through here just before bytes go out:
-    audit-log how long the pipeline actually worked (work_s) and how
-    long the response is being held back to reach the uniform floor
-    (held_s), then sleep to the deadline. The event is the mitigation's
-    operator-side evidence: work_s varies by branch (a parse refusal is
-    sub-millisecond, a snapshot read is not) while the petitioner-
-    observable total is floor_s regardless - and a work_s at or above
-    floor_s (held_s 0) is an overrun the operator should treat as a
-    timing leak and raise the floor. Petitioner-facing timing is
-    unchanged: the event is audit-only and never crosses the gateway."""
-    floor_s = handler.server.latency_target
-    held_s = deadline - time.monotonic()
-    if held_s < 0:
-        held_s = 0.0
-    audit.record(
-        "latency_normalized",
-        {
-            "floor_s": floor_s,
-            "work_s": round(floor_s - held_s, 4),
-            "held_s": round(held_s, 4),
-        },
-    )
-    _wait_until(deadline)
-
-
-def _wait_until(deadline):
-    """Sleep until the monotonic deadline. The latency normalization
-    floor: a request that finishes early is held back so per-response
-    timing carries no information about which backend ran or how far
-    along the pipeline progressed."""
-    remaining = deadline - time.monotonic()
-    if remaining > 0:
-        time.sleep(remaining)
+    work_s varies by branch (a parse refusal is sub-millisecond, a write
+    waits for the disk) while the petitioner sees whole steps. When
+    work_s is above floor_s the petitioner has seen more than one step: a
+    small leak, and a sign that floor_s should be larger here."""
+    work_s = time.monotonic() - arrived
+    held_s = max(1, math.ceil(work_s / floor_s)) * floor_s - work_s
+    time.sleep(held_s)
+    return {
+        "floor_s": floor_s,
+        "work_s": round(work_s, 4),
+        "held_s": round(held_s, 4),
+    }
 
 
 def make_server(host=None, port=None, latency_target=None):
@@ -1053,15 +1065,19 @@ def make_server(host=None, port=None, latency_target=None):
     server. The caller starts it with serve_forever() and stops it with
     shutdown(). Used by serve() below and by the smoke test."""
     bind_host = host or os.environ.get("ARBITER_HOST", DEFAULT_HOST)
+    if bind_host != "localhost" and not ipaddress.ip_address(bind_host).is_loopback:
+        raise ValueError(f"ARBITER_HOST={bind_host}: the gateway listens on loopback only")
     bind_port = int(port if port is not None else os.environ.get("ARBITER_PORT") or DEFAULT_PORT)
     target_s = (
         latency_target
         if latency_target is not None
         else float(os.environ.get("ARBITER_LATENCY_S", DEFAULT_LATENCY_TARGET_S))
     )
-    server = HTTPServer((bind_host, bind_port), _Handler)
-    # Stash the latency target on the server so _Handler instances can
-    # reach it via self.server. HTTPServer is single-threaded by intent
+    if not 0 < target_s < 60:
+        raise ValueError(f"ARBITER_LATENCY_S={target_s}: give seconds, more than 0")
+    server = _Server((bind_host, bind_port), _Handler)
+    # Stash the latency target on the server so _reply() can
+    # reach it. HTTPServer is single-threaded by intent
     # (see serve()'s docstring).
     server.latency_target = target_s
     # Audit-log immediately after a successful bind: the OS socket is
@@ -1096,318 +1112,233 @@ def serve(host=None, port=None, latency_target=None):
 
 
 if __name__ == "__main__":
-    # Smoke test: spin up the gateway on an ephemeral port, send one
-    # POST, verify the response shape and the audit-log records.
-    import sys
+    # Smoke test: a gateway on an ephemeral port, asked over HTTP.
+    import http.client
+    import socket
     import tempfile
     import threading
-    import urllib.request
     from pathlib import Path
 
-    tmp_audit = Path(tempfile.gettempdir()) / "arbiter-gateway-smoke.log"
-    tmp_state = Path(tempfile.gettempdir()) / "arbiter-gateway-smoke.db"
-    for p in (tmp_audit, tmp_state):
-        if p.exists():
-            p.unlink()
-    audit.configure(tmp_audit)
-    state.configure(tmp_state)
-    state.migrate()
-    # Test mode: snapshots.seed_for_test (the read-path sub-test) and the
-    # deferred-rejection path both need it. A gate-refused write now
-    # enqueues a kind="rejection" on the timing layer (the rejection band,
-    # 1-5s in test mode) instead of refusing synchronously, so the
-    # manage_bitcoin / unknown-op probes below exercise enqueue_result.
+    tmp = Path(tempfile.mkdtemp(prefix="arbiter-gateway-smoke-"))
+    os.environ["DESTINATIONS_PATH"] = str(tmp / "destinations.yaml")
+    os.environ["SPACER_STANDING_APPROVALS_PATH"] = str(tmp / "approvals.yaml")
+    # Test mode: snapshots.seed_for_test (the read-path sub-test), the
+    # delays of 1-5 s and the short poll floor all need it.
     os.environ["SPACER_TIMING_MODE"] = "test"
+    for name in ("SPACER_MODE", "SPACER_DENOMINATIONS", "SPACER_DENOMINATIONS_PATH"):
+        os.environ.pop(name, None)
+    audit.configure(tmp / "audit.log")
+    state.configure(tmp / "state.db")
+    state.migrate()
 
-    # Bind port 0 so the OS picks a free ephemeral port; avoids
-    # collisions if the smoke test runs concurrently.
-    server = make_server(host="127.0.0.1", port=0, latency_target=0.05)
-    bind_port = server.server_address[1]
+    # Only loopback, and a latency step that means something.
+    for wrong in ({"host": "0.0.0.0"}, {"host": "192.168.1.5"}, {"latency_target": 0}):
+        try:
+            make_server(port=0, **wrong)
+            raise SystemExit(f"FAIL: the gateway started with {wrong}")
+        except ValueError:
+            pass
+
+    STEP_S = 0.1
+    server = make_server(host="127.0.0.1", port=0, latency_target=STEP_S)
+    port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
-    try:
-        # Send a well-formed request with an unknown op. Unknown ops park
-        # in HITL, but the gateway no longer refuses synchronously: it
-        # defers the refusal through the result registry and returns the
-        # SAME received-ack a gate-passed write returns, so submit carries
-        # no recognized-vs-unknown-op signal. The petitioner sees only
-        # received+handle; the HITL park and the deferral are audit-logged
-        # for the operator.
-        body = json.dumps({"op": "smoke_ping"}).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        t0 = time.monotonic()
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200, f"expected 200, got {resp.status}"
-            response_body = resp.read()
-        elapsed = time.monotonic() - t0
-        # Latency normalization floor was 0.05s; the actual response must
-        # not return faster than the floor (it applies to the deferred-
-        # refusal path identically to a pass). Allow a small jitter
-        # tolerance below the floor for clock granularity.
-        assert elapsed >= 0.045, f"latency floor not enforced: elapsed {elapsed:.3f}s"
-        unknown_ack = json.loads(response_body.decode("utf-8"))
-        # Received-ack shape: exactly {status: received, handle: <str>},
-        # byte-shape-identical to what a gate-passed write returns.
-        assert set(unknown_ack) == {"status", "handle"}, unknown_ack
-        assert unknown_ack["status"] == "received", unknown_ack
-        assert isinstance(unknown_ack["handle"], str) and unknown_ack["handle"], unknown_ack
 
-        # Send a known write op (manage_bitcoin) with an off-ladder
-        # amount. The denomination gate (doc 12 G2) is checked first,
-        # ahead of the registry, so an off-ladder amount is refused and
-        # audits decision_refuse_denomination without needing a configured
-        # registry. 1234 is not on DEFAULT_LADDER. The refusal is deferred:
-        # the response is the received-ack, not a synchronous refusal.
-        body = json.dumps(
-            {"op": "manage_bitcoin", "recipient_token": "ABCDE4", "amount_sats": 1234}
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200
-            denom_ack = json.loads(resp.read().decode("utf-8"))
-        assert isinstance(denom_ack.get("handle"), str) and denom_ack["handle"], denom_ack
-        assert denom_ack == {"status": "received", "handle": denom_ack["handle"]}, denom_ack
+    def ask(raw, **headers):
+        """POST raw (a dict becomes JSON). Returns (response, seconds)."""
+        if isinstance(raw, dict):
+            raw = json.dumps(raw)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        started = time.monotonic()
+        conn.request("POST", "/", raw, {"Content-Type": "application/json", **headers})
+        reply = conn.getresponse()
+        body = json.loads(reply.read())
+        took = time.monotonic() - started
+        assert reply.status == 200, reply.status
+        # Nothing about the software or the clock.
+        assert sorted(k for k, _ in reply.getheaders()) == ["Content-Length", "Content-Type"]
+        assert took >= STEP_S * 0.95, f"answered after {took:.3f}s, before the step"
+        conn.close()
+        return body, took
 
-        # Probe-cost / indistinguishability check (the property this bead
-        # restores): the unknown-op refusal and the denomination refusal
-        # are wire-indistinguishable from each other AND from a
-        # gate-passed write - identical key set, identical status - so a
-        # petitioner cannot tell at submit which gate fired, or whether
-        # one fired at all. Only the random per-call handle differs; which
-        # gate actually refused lives in the audit log, operator-side.
-        assert set(unknown_ack) == set(denom_ack) == {"status", "handle"}, (
-            unknown_ack,
-            denom_ack,
-        )
-        assert unknown_ack["status"] == denom_ack["status"] == "received"
+    def events():
+        with open(tmp / "audit.log") as f:
+            return [json.loads(line) for line in f]
 
-        # The deferred refusal is real, not dropped: a kind="rejection"
-        # entry sits on the result side under the ack's handle, carrying
-        # the uniform _REJECTION_PAYLOAD - the same {"status": "failed"}
-        # the executor emits for a dispatched-but-failed action. Inspected
-        # arbiter-internally; this never crosses the gateway.
-        pend = timing.pending_result(denom_ack["handle"])
-        assert pend is not None, "a gate refusal must queue a deferred rejection"
-        _ready, rej_payload, rej_kind = pend
-        assert rej_kind == "rejection", pend
-        assert rej_payload == {"status": "failed"}, pend
+    def names():
+        return [e["event"] for e in events()]
 
-        # Drive it through the result registry (what
-        # executor.deliver_due_results does once the rejection window
-        # elapses) and poll via HTTP: the refusal surfaces only now, in
-        # the SAME {"status": "result", "result": {...}} envelope a real
-        # outcome uses, with a payload uniform with a dispatched-but-
-        # failed send. This is the "indistinguishable at the wire until
-        # result delivery" property (doc 05 §4.7, §4.8).
-        for _h, _res, _kind in timing.due_results(now=time.time() + 60.0):
-            results.deposit(_h, _res, kind=_kind)
-            timing.drop_result(_h)
-        body = json.dumps(
-            {"op": "poll", "handle": denom_ack["handle"]}
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200
-            rej_poll = json.loads(resp.read().decode("utf-8"))
-        assert rej_poll == {"status": "result", "result": {"status": "failed"}}, rej_poll
+    def outcome(handle):
+        """What executor.deliver_due_results does once the window is
+        over, and then the petitioner's poll."""
+        for h, result, kind in timing.due_results(now=time.time() + 60.0):
+            results.deposit(h, result, kind=kind)
+            timing.drop_result(h)
+        return ask({"op": "poll", "handle": handle})[0]
 
-        # Send a malformed request (not JSON). Should also refuse
-        # uniformly, with no information about the parse failure.
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=b"not json",
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200
-            assert json.loads(resp.read().decode("utf-8")) == {"status": "refused"}
-
-        # Read path, pre-first-refresh (doc 15): no snapshot row exists,
-        # so query_balance refuses uniformly - wire-indistinguishable
-        # from every other refusal - and never touches a backend (none
-        # is configured in this smoke; a live read would error, not
-        # refuse). Audit logs decision_refuse_snapshot_unavailable.
-        body = json.dumps({"op": "query_balance"}).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200
-            assert json.loads(resp.read().decode("utf-8")) == {"status": "refused"}
-
-        # Read path, snapshot present: the gateway serves the stored
-        # value verbatim (no present(), no quantize, no backend - all
-        # of that ran at refresh time) and audit-logs balance_served
-        # with the snapshot age.
-        snapshots.seed_for_test(
-            "query_balance", 14_000, time.time() - 2.0, time.time() + 100.0
-        )
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200
-            served_body = json.loads(resp.read().decode("utf-8"))
-        assert served_body == {"status": "ok", "balance_sats": 14_000}, served_body
-
-        # Result-poll path (§4.8). Deposit a result behind the gateway,
-        # then exercise the poll fast-path end-to-end via HTTP. The
-        # poll has its own routing branch (read-only, no destination
-        # gate) and returns the binary {"status": "result"|"not_yet"}
-        # envelope.
-        H = "smoke_handle"
-        results.deposit(H, {"txid": "deadbeef"}, kind="result")
-
-        body = json.dumps({"op": "poll", "handle": H}).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200
-            poll_body = json.loads(resp.read().decode("utf-8"))
-        assert poll_body == {
-            "status": "result",
-            "result": {"txid": "deadbeef"},
-        }, f"unexpected poll body: {poll_body!r}"
-
-        # Second poll within the 10-min floor: indistinguishable
-        # "not_yet" envelope, registry state untouched.
-        body = json.dumps({"op": "poll", "handle": H}).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            poll_body = json.loads(resp.read().decode("utf-8"))
-        assert poll_body == {"status": "not_yet"}, (
-            f"floor-throttled poll must return not_yet: {poll_body!r}"
-        )
-
-        # Poll for a never-existed handle: "not_yet", same envelope as
-        # floor throttle and as already-consumed.
-        body = json.dumps({"op": "poll", "handle": "never_existed"}).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            poll_body = json.loads(resp.read().decode("utf-8"))
-        assert poll_body == {"status": "not_yet"}
-
-        # Poll with no handle field: "not_yet" (bad input maps to the
-        # uniform envelope on the wire).
-        body = json.dumps({"op": "poll"}).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{bind_port}/",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            poll_body = json.loads(resp.read().decode("utf-8"))
-        assert poll_body == {"status": "not_yet"}
-    finally:
-        server.shutdown()
-        server.server_close()
-        t.join(timeout=2)
-
-    # Verify the audit log captured the boot event, every request
-    # receipt, the HITL deferral, the two deferred-rejection tails, the
-    # parse-failure refusal, and the result-poll path (deposit, ok,
-    # throttled, unknown, bad_input, decision_allow for the poll calls).
-    with open(tmp_audit) as f:
-        records = [json.loads(line) for line in f if line.strip()]
-    events = [r["event"] for r in records]
-    assert "gateway_start" in events, events
-    # 9 well-formed requests reach _parse_request: the smoke_ping
-    # (unknown op), the off-ladder manage_bitcoin, the poll of the
-    # deferred rejection, the two query_balance reads (pre-snapshot
-    # refusal, snapshot-served), plus four more polls. The malformed
-    # "not json" request is rejected at _parse_request before
-    # request_received.
-    assert events.count("request_received") == 9, events
-    # Every sent response lands in the disclosure record (doc 13 §3):
-    # the two write refusals (now received-acks), the deferred-rejection
-    # poll, the parse-failure refusal, the two read responses, and the
-    # four poll responses = 10.
-    assert events.count("disclosure") == 10, events
-    # Every sent response is latency-normalized AND audited as such:
-    # one latency_normalized record per disclosure, carrying the floor,
-    # the pipeline's actual work time, and the hold that padded it to
-    # the floor. work_s + held_s == floor_s within rounding whenever
-    # the pipeline finished early (held_s > 0).
-    latency_recs = [r for r in records if r["event"] == "latency_normalized"]
-    assert len(latency_recs) == 10, events
-    for r in latency_recs:
-        pl = r["payload"]
-        assert pl["floor_s"] == 0.05, pl
-        assert pl["held_s"] >= 0, pl
-        assert set(pl) == {"floor_s", "work_s", "held_s"}, pl
-    assert "decision_defer_hitl" in events, events
-    # Both write refusals (unknown op, off-ladder denomination) defer
-    # through the result registry rather than refusing synchronously,
-    # each recording a decision_defer_rejection tail with its handle
-    # and the rejection window's committed ready_at (a future epoch
-    # timestamp; hold_s is its distance from enqueue, 1-5s in test
-    # mode).
-    assert events.count("decision_defer_rejection") == 2, events
-    for r in records:
-        if r["event"] != "decision_defer_rejection":
-            continue
-        pl = r["payload"]
-        assert pl["ready_at"] > 0 and 0 < pl["hold_s"] <= 5.5, pl
-    assert events.count("decision_refuse") == 1, events
-    # The off-ladder manage_bitcoin was refused at the amount gate,
-    # ahead of the registry (doc 12 G2) - now deferred, not synchronous.
-    assert "decision_refuse_denomination" in events, events
-    # Read path (doc 15): the pre-snapshot read refused with its own
-    # audit marker; the served read recorded the served value + age.
-    assert "decision_refuse_snapshot_unavailable" in events, events
-    assert "balance_served" in events, events
-    # Poll path: deposit, ok, throttled, unknown, bad_input must all
-    # appear. The bad-input case audit-logs at the gateway layer
-    # (decision_poll_bad_input) without reaching results.poll().
-    for required in (
-        "result_deposit",
-        "result_poll_ok",
-        "result_poll_throttled",
-        "result_poll_unknown",
-        "decision_poll_bad_input",
+    # Refused writes: an op nobody knows, an amount off the ladder (doc 12
+    # G2), a token nobody registered. The answer is the one a write that
+    # passed gets: received and a handle. Which gate refused is in the
+    # audit log only, and the petitioner learns "failed" from a later
+    # poll, in the envelope a real outcome uses (doc 05 §4.7, §4.8).
+    for request, event in (
+        ({"op": "smoke_ping"}, "decision_defer_hitl"),
+        ({"op": "manage_bitcoin", "recipient_token": "ABCDE4", "amount_sats": 1234},
+         "decision_refuse_denomination"),
+        ({"op": "manage_bitcoin", "recipient_token": "ABCDE4", "amount_sats": 1000},
+         "decision_refuse_registry"),
+        ({"op": "manage_bitcoin", "amount_sats": 1000}, "decision_refuse_registry"),
+        ({"op": "manage_lightning", "recipient_token": "ABCDE4", "amount_msats": 1000000},
+         "decision_refuse_mode"),
     ):
-        assert required in events, f"audit missing {required}: {events!r}"
-    # Four successful poll routings (the deferred-rejection poll, plus
-    # ok, throttled, unknown) plus the snapshot-served read log
-    # decision_allow; the bad-input poll uses its own marker
-    # (decision_poll_bad_input), so decision_allow appears exactly 5 times.
-    assert events.count("decision_allow") == 5, events
-    print(f"OK: gateway pipeline round-trips at audit={tmp_audit}, port={bind_port}")
+        ack, _ = ask(request)
+        assert ack == {"status": "received", "handle": ack["handle"]}, ack
+        assert len(ack["handle"]) == 32, ack
+        assert event in names() and names().count("decision_defer_rejection") == 1, names()
+        assert outcome(ack["handle"]) == {"status": "result", "result": {"status": "failed"}}
+        # Every request is on disk before its reply.
+        seen = names()
+        assert seen.index("request_received") < seen.index(event) < seen.index("disclosure")
+        os.truncate(tmp / "audit.log", 0)
+
+    # A write that passes looks the same, however the token is spelled.
+    _, token = registry.add("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7")
+    (tmp / "approvals.yaml").write_text(
+        f"approvals:\n  - op: manage_bitcoin\n    destination: {token}\n    max_amount_sats: 1000\n"
+    )
+    ack, _ = ask({"op": "manage_bitcoin", "recipient_token": token.lower(), "amount_sats": 1000})
+    assert ack == {"status": "received", "handle": ack["handle"]}, ack
+    [(handle, op, params)] = timing.due_actions(now=time.time() + 60.0)
+    assert (handle, params["recipient_token"]) == (ack["handle"], token), params
+
+    # Something breaks at a gate: the same again.
+    real_matches = standing_approvals.matches
+    standing_approvals.matches = lambda *a: 1 / 0
+    ack, _ = ask({"op": "manage_bitcoin", "recipient_token": token, "amount_sats": 1000})
+    standing_approvals.matches = real_matches
+    assert ack == {"status": "received", "handle": ack["handle"]}, ack
+    assert "gateway_error" in names(), names()
+    assert outcome(ack["handle"]) == {"status": "result", "result": {"status": "failed"}}
+
+    # What is not a proper request is refused at once, always alike.
+    for raw in (
+        "not json", "", "[]", "{}", '{"op": 7}', '{"op": "poll", "handle": NaN}',
+        '{"op": "manage_bitcoin", "amount_sats": true}',
+        '{"op": "manage_bitcoin", "amount_sats": 1e3}',
+        '{"op": "poll", "handle": ["a"]}', "[" * 2000,
+        {"op": "poll", "handle": "x" * MAX_PLAIN_REQUEST_BYTES},
+        {"op": "defund_ecash", "token": "x" * MAX_REQUEST_BYTES},
+    ):
+        assert ask(raw)[0] == {"status": "refused"}, raw
+    assert ask({"op": "query_balance"}, Origin="http://example.com")[0] == {"status": "refused"}
+    # A big defund token is a proper request.
+    assert ask({"op": "defund_ecash", "token": "x" * 9000})[0]["status"] == "received"
+
+    # Read path (doc 15): before the first refresh there is nothing to
+    # serve. Then the stored value goes out verbatim, with the snapshot's
+    # age in the audit log. The gateway never asks a backend: none is
+    # configured here.
+    assert ask({"op": "query_balance"})[0] == {"status": "refused"}
+    assert "decision_refuse_snapshot_unavailable" in names()
+    snapshots.seed_for_test("query_balance", 14_000, time.time() - 2.0, time.time() + 100.0)
+    assert ask({"op": "query_balance"})[0] == {"status": "ok", "balance_sats": 14_000}
+    assert "balance_served" in names()
+
+    # Result polls (§4.8): the result, then the floor. A handle nobody
+    # knows and no handle at all look like the floor.
+    results.deposit("smoke_handle", {"txid": "deadbeef"}, kind="result")
+    poll = {"op": "poll", "handle": "smoke_handle"}
+    assert ask(poll)[0] == {"status": "result", "result": {"txid": "deadbeef"}}
+    assert ask(poll)[0] == {"status": "not_yet"}
+    for other in ({"op": "poll", "handle": "never_existed"}, {"op": "poll"},
+                  {"op": "poll", "handle": "\ud800"}):
+        assert ask(other)[0] == {"status": "not_yet"}, other
+    for event in ("result_poll_ok", "result_poll_throttled", "result_poll_unknown",
+                  "decision_poll_bad_input"):
+        assert event in names(), event
+
+    # The audit log cannot be written: no balance and no result leaves.
+    # A write is still acknowledged, it cannot be told from a refused one.
+    results.deposit("second_handle", {"txid": "deadbeef"}, kind="result")
+    complaints = []
+    real_append, real_complain = audit._append, audit.complain
+    audit.complain = complaints.append
+
+    def full_disk(lines, sync):
+        if "disclosure" in lines or "latency" in lines:
+            raise OSError(28, "No space left on device")
+        real_append(lines, sync)
+
+    audit._append = full_disk
+    assert ask({"op": "query_balance"})[0] == {"status": "refused"}
+    assert ask({"op": "poll", "handle": "second_handle"})[0] == {"status": "not_yet"}
+    assert ask({"op": "smoke_ping"})[0]["status"] == "received"
+
+    def full_disk(lines, sync):
+        raise OSError(28, "No space left on device")
+
+    audit._append = full_disk
+    assert ask({"op": "query_balance"})[0] == {"status": "refused"}
+    assert ask({"op": "poll", "handle": "second_handle"})[0] == {"status": "not_yet"}
+    assert len(complaints) >= 8, complaints
+    audit._append, audit.complain = real_append, real_complain
+
+    # Work that takes longer than one step is rounded up to the next.
+    real_poll = results.poll
+    results.poll = lambda handle: time.sleep(STEP_S * 1.2) or real_poll(handle)
+    _, took = ask(poll)
+    assert took >= STEP_S * 1.95, f"{took:.3f}s, not two steps"
+    results.poll = real_poll
+
+    # The step starts when the request is there, not when somebody
+    # connects: connecting early gains nothing.
+    raw = json.dumps(poll).encode()
+    with socket.create_connection(("127.0.0.1", port)) as s:
+        time.sleep(STEP_S * 1.5)
+        started = time.monotonic()
+        s.sendall(b"POST / HTTP/1.0\r\nContent-Length: %d\r\n\r\n%s" % (len(raw), raw))
+        assert s.recv(65536).startswith(b"HTTP/1.0 200 ")
+        assert time.monotonic() - started >= STEP_S * 0.95
+
+    # A client that stalls, or sends a byte now and then, is cut off, and
+    # the next one is served.
+    REQUEST_TIME_S = 0.6
+    for start in (b"", b"POST / HTTP/1.0\r\nContent-Length: 50\r\n\r\n"):
+        with socket.create_connection(("127.0.0.1", port)) as s:
+            s.sendall(start)
+            started = time.monotonic()
+            while time.monotonic() - started < 5:
+                try:
+                    s.sendall(b"P")
+                except OSError:
+                    break
+                time.sleep(0.1)
+            assert time.monotonic() - started < 3, "a dripping client was not cut off"
+        assert ask(poll)[0] == {"status": "not_yet"}
+    REQUEST_TIME_S = 10.0
+    assert names().count("decision_refuse") >= 13, names()
+
+    # HTTP that cannot be parsed gets the same refusal.
+    for raw in (b"\x00\xff\r\n\r\n", b"GET / HTTP/9.9\r\n\r\n", b"X\r\n\r\n"):
+        with socket.create_connection(("127.0.0.1", port)) as s:
+            s.sendall(raw)
+            answer = b""
+            while chunk := s.recv(65536):
+                answer += chunk
+        assert answer.endswith(b'{"status":"refused"}'), answer
+
+    server.shutdown()
+    server.server_close()
+    t.join(timeout=2)
+
+    # Every reply was recorded, with how long it was held back.
+    log = events()
+    for e in log:
+        if e["event"] == "latency_normalized":
+            p = e["payload"]
+            assert set(p) == {"floor_s", "work_s", "held_s"}, p
+            steps = (p["work_s"] + p["held_s"]) / p["floor_s"]
+            assert steps > 0.99 and abs(steps - round(steps)) < 0.01, p
+    print(f"OK: gateway pipeline round-trips at {tmp}, port={port}")
     sys.exit(0)

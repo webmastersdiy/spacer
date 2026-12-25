@@ -666,7 +666,7 @@ def _every_tick(job):
                     {"job": job.__name__, "error": f"{type(e).__name__}: {e}"[:300]},
                 )
             except Exception as audit_error:
-                print(f"{job.__name__}: {e}; audit log: {audit_error}", file=sys.stderr, flush=True)
+                audit.complain(f"{audit_error} (while reporting on {job.__name__}: {e})")
         _stop.wait(pause)
 
 

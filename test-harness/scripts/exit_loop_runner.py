@@ -440,12 +440,12 @@ def _apply_precondition(precondition):
       ("anchor_floor", handle, seconds_ago)
         Inserts a result_poll_floor row with last_poll_at = now -
         seconds_ago. A subsequent poll on the handle within the
-        10-min floor window returns "not_yet" without consulting the
+        floor window returns "not_yet" without consulting the
         results table, exercising the §4.8 throttle path without
         having to run a prior consuming poll.
-      ("consume", handle)
-        Marks a deposited result already-consumed. Exercises the
-        idempotent-retrieval path without a prior poll.
+      ("consume", handle, seconds_ago)
+        Marks a deposited result as retrieved seconds_ago. Exercises
+        the repeated-retrieval paths without a prior poll.
       ("seed_scale_state", active_tier, active_scale, target_tier,
                            target_scale, due_at_delta_s)
         Direct write of the singleton scale_state row via
@@ -516,11 +516,11 @@ def _apply_precondition(precondition):
                 (handle, anchor),
             )
     elif op == "consume":
-        _, handle = precondition
+        _, handle, seconds_ago = precondition
         with state.connect() as conn:
             conn.execute(
                 "UPDATE results SET consumed = 1, consumed_at = ? WHERE handle = ?",
-                (time.time(), handle),
+                (time.time() - seconds_ago, handle),
             )
     elif op == "seed_scale_state":
         (_, active_tier, active_scale, target_tier, target_scale,
@@ -763,15 +763,15 @@ VARIANTS = [
         "uses_arbiter": True,
         "preconditions": [
             ("deposit", "h_throttle", {"x": 1}, "result"),
-            # Anchor the floor 60s ago: well inside §4.8's 10-min
-            # window, so the next poll throttles without consulting
+            # Anchor the floor just now: inside the window (10 s in
+            # test mode), so the next poll throttles without consulting
             # the results table.
-            ("anchor_floor", "h_throttle", 60),
+            ("anchor_floor", "h_throttle", 0),
         ],
         "expected": lambda r: r == {"status": "not_yet"},
         "description": (
-            "Poll throttled by the §4.8 10-minute floor. The result "
-            "is present but the floor anchors only 60s ago; the "
+            "Poll throttled by the §4.8 poll floor. The result "
+            "is present but the last poll was a moment ago; the "
             "gateway returns 'not_yet' without reaching the results "
             "table. Audit logs result_poll_throttled."
         ),
@@ -782,14 +782,30 @@ VARIANTS = [
         "uses_arbiter": True,
         "preconditions": [
             ("deposit", "h_consumed", {"x": 1}, "result"),
-            ("consume", "h_consumed"),
+            ("consume", "h_consumed", results.REDELIVERY_S + 60),
         ],
         "expected": lambda r: r == {"status": "not_yet"},
         "description": (
-            "Poll a handle whose entry was already retrieved. The "
-            "§4.8 idempotent-retrieval invariant: subsequent polls "
-            "return 'not_yet' indistinguishably from never-existed. "
+            "Poll a handle whose entry was retrieved more than a day "
+            "ago (§4.8): the payload is erased and the answer is "
+            "'not_yet', like for a handle that never existed. "
             "Audit logs result_poll_already_consumed."
+        ),
+    },
+    {
+        "path": ("result", "poll", "asked-again"),
+        "petcli_args": ["result", "poll", "--handle", "h_again"],
+        "uses_arbiter": True,
+        "preconditions": [
+            ("deposit", "h_again", {"x": 1}, "result"),
+            ("consume", "h_again", 60),
+        ],
+        "expected": lambda r: r == {"status": "result", "result": {"x": 1}},
+        "description": (
+            "Poll a handle whose entry was retrieved a minute ago "
+            "(§4.8): the first reply may have been lost on the way, "
+            "so the same result comes again. Audit logs result_poll_ok "
+            "with again = true."
         ),
     },
     {

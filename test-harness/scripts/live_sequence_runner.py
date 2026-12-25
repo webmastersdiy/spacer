@@ -673,14 +673,15 @@ def cmd_cycle():
         raise StepError(f"floor-throttled poll: {th}")
     watch.wait_for(ev("result_poll_throttled", handle=h1), 10,
                    "throttled audit")
-    aged = [h for h in st["handles"] if t_start - h["ts"] > 660]
+    # Past the poll floor and within a day the same result comes again.
+    aged = [h for h in st["handles"] if 660 < t_start - h["ts"] < 80000]
     if aged:
         ac = petcli("result", "poll", f"--handle={aged[-1]['h']}")
-        if ac != {"status": "not_yet"}:
-            raise StepError(f"aged consumed poll: {ac}")
-        watch.wait_for(ev("result_poll_already_consumed",
-                          handle=aged[-1]["h"]), 10, "already-consumed audit")
-        log("  aged-handle already_consumed path exercised")
+        if ac.get("status") != "result":
+            raise StepError(f"asking again for an aged handle: {ac}")
+        watch.wait_for(ev("result_poll_ok", handle=aged[-1]["h"], again=True),
+                       10, "asked-again audit")
+        log("  aged handle fetched again")
     tui_capture(cdir, "s7-negatives",
                 ["decision_refuse_denomination", "decision_refuse_registry",
                  "decision_refuse_allowance", "decision_defer_hitl",

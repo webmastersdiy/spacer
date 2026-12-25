@@ -8,10 +8,17 @@ write. There is no code path in this module that edits or deletes
 existing records; immutability rests on that absence and on the fact
 that the petitioner cannot reach the arbiter's filesystem at all.
 
+An fsync on an SD card can take tens of milliseconds, and how many
+records a request causes depends on what was decided. So the gateway
+collects them (hold) and writes them all at once (flush): every request
+costs one fsync, and the petitioner cannot count them on its clock.
+
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §4.5.
 """
 import json
 import os
+import sys
+import threading
 import time
 from pathlib import Path
 from threading import Lock
@@ -25,6 +32,7 @@ DEFAULT_PATH = Path(__file__).resolve().parent.parent / "state" / "audit.log"
 _lock = Lock()
 _fd = None
 _path = None
+_held = threading.local()  # .lines: this thread's records since hold()
 
 
 def configure(path=None):
@@ -41,13 +49,15 @@ def configure(path=None):
         _path = target
 
 
-def record(event, payload=None):
+def record(event, payload=None, sync=True):
     """Append one record. event is a short string (e.g., "request_received",
     "decision_allow", "decision_deny"); payload must be JSON-serializable.
     Returns only after fsync, so a successful return means the record is
-    on disk. Raises OSError if it is not (a full disk)."""
-    if _fd is None:
-        configure()
+    on disk. Raises OSError if it is not (a full disk). Between hold() and
+    flush() it only collects.
+
+    sync=False is for measurements: the record is written now, but it
+    reaches the disk with the next one."""
     line = json.dumps(
         {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -57,7 +67,30 @@ def record(event, payload=None):
         separators=(",", ":"),
         sort_keys=True,
     ) + "\n"
-    data = line.encode("utf-8")
+    held = getattr(_held, "lines", None)
+    if held is None:
+        _append(line, sync)
+    else:
+        held.append(line)
+
+
+def hold():
+    """From now on, collect this thread's records in memory."""
+    _held.lines = []
+
+
+def flush():
+    """Write what was collected with one fsync, and stop collecting.
+    Raises OSError like record()."""
+    lines, _held.lines = getattr(_held, "lines", None), None
+    if lines:
+        _append("".join(lines), sync=True)
+
+
+def _append(lines, sync):
+    if _fd is None:
+        configure()
+    data = lines.encode("utf-8")
     # The lock serializes the writers in this process; the arbiter is
     # single-process by design (§4.1).
     with _lock:
@@ -68,7 +101,18 @@ def record(event, payload=None):
             data = b"\n" + data
         if os.write(_fd, data) != len(data):
             raise OSError("the audit log took only a part of the record")
-        os.fsync(_fd)
+        if sync:
+            os.fsync(_fd)
+
+
+def complain(message):
+    """The last resort when the log itself cannot be written: stderr,
+    which systemd keeps. It may be gone, too (a closed terminal), and
+    that must not stop anybody."""
+    try:
+        print(f"audit log: {message}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def path():
@@ -79,7 +123,6 @@ def path():
 
 if __name__ == "__main__":
     # Smoke test: write 2 records to a temp file, read them back, verify.
-    import sys
     import tempfile
 
     tmp = Path(tempfile.gettempdir()) / "arbiter-audit-smoke.log"
@@ -103,6 +146,24 @@ if __name__ == "__main__":
         f.write('{"event":"torn","pay')
     record("smoke_test", {"sequence": 3})
     assert json.loads(tmp.read_text().splitlines()[-1])["payload"] == {"sequence": 3}
+
+    # Collected records arrive together, in order, with one fsync.
+    os_fsync, synced = os.fsync, []
+    os.fsync = lambda fd: synced.append(fd)
+    before = tmp.read_text()
+    hold()
+    record("smoke_test", {"sequence": 6})
+    record("smoke_test", {"sequence": 7})
+    assert tmp.read_text() == before and not synced
+    flush()
+    added = [json.loads(line) for line in tmp.read_text()[len(before):].splitlines()]
+    assert [r["payload"]["sequence"] for r in added] == [6, 7] and len(synced) == 1
+    flush()  # nothing left to write
+    record("smoke_test", {"sequence": 8}, sync=False)
+    assert len(synced) == 1
+    record("smoke_test", {"sequence": 9})
+    assert len(synced) == 2
+    os.fsync = os_fsync
 
     # A record that did not reach the disk whole is an error.
     os_write = os.write
