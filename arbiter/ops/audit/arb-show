@@ -37,14 +37,22 @@ EOF
 fi
 when="$1"
 
+# git fills in what is missing with the current time. Here a minute, the
+# way the other scripts print it, means up to its last second, and a day
+# means up to its end.
+case "$when" in
+    *:[0-9][0-9]:[0-9][0-9]) ;;
+    *[0-9]:[0-9][0-9]) when="$when:59" ;;
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) when="$when 23:59:59" ;;
+esac
+
 # Resolve to the most recent commit at or before <when>. -n 1 returns
 # at most one. If nothing matches (no commits in window), fall back
 # to the oldest commit and warn.
-hash="$(git log -n 1 --before="$when" --pretty=format:'%H' || true)"
+hash="$(git log -n 1 --before="$when" --pretty=format:'%H')"
 if [ -z "$hash" ]; then
     printf "No snapshot at or before '%s'. The oldest commit is:\n" "$when"
-    git log --reverse -n 1 --pretty=format:'  %cI  %H' || true
-    printf "\n"
+    git log --reverse --pretty=tformat:'  %cI  %H' | head -n 1
     exit 1
 fi
 
@@ -53,7 +61,7 @@ date_human="$(echo "$ts" | cut -c1-16 | tr 'T' ' ')"
 files="$(git show --name-only --format= "$hash" | sed '/^$/d')"
 nfiles="$([ -z "$files" ] && echo 0 || printf '%s\n' "$files" | wc -l | tr -d ' ')"
 
-printf "Snapshot at %s (UTC):\n" "$date_human"
+printf "Snapshot at %s:\n" "$date_human"
 
 if [ "$nfiles" -eq 0 ]; then
     printf "  (empty commit - no file changes)\n"

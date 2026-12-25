@@ -1,0 +1,10 @@
+# systemd unit for snapshot.sh, started every minute by the timer of the
+# same name. Installing: README.md in this directory.
+
+[Unit]
+Description=Spacer arbiter continuous git snapshot
+
+[Service]
+Type=oneshot
+User=arbiter
+ExecStart=/opt/arbiter/ops/snapshot.sh

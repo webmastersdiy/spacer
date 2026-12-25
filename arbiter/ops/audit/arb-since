@@ -36,12 +36,16 @@ EOF
     exit 2
 fi
 when="$1"
+# git would take a day without a time to mean this very time on that day.
+case "$when" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) when="$when 00:00" ;;
+esac
 
 printf "Since %s:\n" "$when"
 
 tmp="$(mktemp -t arb-since.XXXXXX)"
 trap 'rm -f "$tmp"' EXIT
-git log --since="$when" --reverse --pretty=tformat:'%H %cI' > "$tmp" || true
+git log --since="$when" --reverse --pretty=tformat:'%H %cI' > "$tmp"
 
 if [ ! -s "$tmp" ]; then
     printf "  (no changes in this window)\n"
@@ -60,6 +64,7 @@ while read -r hash ts; do
     cfg="$(printf '%s\n' "$files" | grep '^config/' || true)"
     src="$(printf '%s\n' "$files" | grep '^src/' || true)"
     bin_="$(printf '%s\n' "$files" | grep '^bin/' || true)"
+    other="$(printf '%s\n' "$files" | grep -Ev '^(config|src|bin)/' || true)"
 
     [ -n "$cfg" ] && {
         nfiles="$(printf '%s\n' "$cfg" | wc -l | tr -d ' ')"
@@ -90,6 +95,11 @@ while read -r hash ts; do
     [ -n "$bin_" ] && {
         paths="$(printf '%s\n' "$bin_" | paste -sd ',' - | sed 's/,/, /g')"
         printf "  %s  binary update  %s\n" "$date_time" "$paths"
+    }
+
+    [ -n "$other" ] && {
+        paths="$(printf '%s\n' "$other" | paste -sd ',' - | sed 's/,/, /g')"
+        printf "  %s  other          %s\n" "$date_time" "$paths"
     }
 done < "$tmp"
 

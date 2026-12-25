@@ -67,6 +67,15 @@ arbiter/lnd/
 arbiter/ecash/
 arbiter/data/
 
+# The operator's own files: real addresses, limits, the mint. This
+# repository is public. (A deployed arbiter has a private repository of
+# its own that tracks them, see arbiter/ops/README.md.)
+arbiter/config/destinations.yaml
+arbiter/config/standing_approvals.yaml
+arbiter/config/ecash.yaml
+arbiter/config/denominations.yaml
+arbiter/config/arbiter.env
+
 # Local Go SDK / module cache
 go/
 go-cache/

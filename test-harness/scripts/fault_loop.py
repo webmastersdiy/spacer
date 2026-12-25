@@ -239,6 +239,18 @@ class Rig:
         assert out.returncode == 0, out.stderr or out.stdout
         return dict(part.split("=", 1) for part in out.stdout.split())["token"]
 
+    def shell(self, script, *args):
+        """Run one of the operator's scripts, with dash where there is one."""
+        sh = "/bin/dash" if os.path.exists("/bin/dash") else "/bin/sh"
+        return subprocess.run(
+            [sh, str(script), *map(str, args)], env=self.env, capture_output=True, text=True, timeout=60,
+        )
+
+    def git(self, root, *args):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], env=self.env, capture_output=True, text=True, timeout=60,
+        ).stdout
+
     def launch(self, biggest_file=None):
         """Start an arbiter process. biggest_file is how many bytes a
         file of its can grow to: a full disk for the one that hits it."""
@@ -911,6 +923,98 @@ def private_files(rig):
         str(p.relative_to(r.dir)) for p in (r.dir / "state").iterdir() if p.stat().st_mode & 0o077
     ]
     assert not open_files, f"readable by others: {open_files}"
+
+
+def _deployed(r):
+    """arbiter/ops/deploy.sh into this rig. Debian's sh is dash."""
+    root = r.dir / "arbiter"
+    done = r.shell(REPO / "arbiter/ops/deploy.sh", root)
+    assert done.returncode == 0, done.stderr
+    return root
+
+
+@case
+def host_check(rig):
+    """arbiter/bin/check passes on a good setup and names what is wrong."""
+    r = rig()
+    r.register(ADDRESS_A)
+    root = _deployed(r)
+
+    def check():
+        return subprocess.run(
+            [sys.executable, str(root / "ops/check_host.py")],
+            env=r.env, capture_output=True, text=True, timeout=60,
+        )
+    good = check()
+    assert good.returncode == 0, good.stdout + good.stderr
+    assert "50,000 sats" in good.stdout and "1 destinations" in good.stdout, good.stdout
+    before = len(r.events())
+    r.approve(None, text="approvals:\n  - op: manage_bitcoin\n    destination: any\n")
+    r.node(chain="main")
+    os.chmod(root, 0o755)
+    bad = check()
+    assert bad.returncode == 1 and bad.stdout.count("\nFIX") == 3, bad.stdout + bad.stderr
+    for problem in ("not signet", "max_amount_sats", "chmod 700"):
+        assert problem in bad.stdout, (problem, bad.stdout)
+    assert len(r.events()) == before, "the check wrote to the audit log"
+
+
+@case
+def settings_file(rig):
+    """The launchers read config/arbiter.env, so that the registry and the
+    arbiter always agree on the network."""
+    r = rig()
+    root = _deployed(r)
+    (r.dir / "bin/python3").symlink_to(sys.executable)
+    r.env["PATH"] = f"{r.dir}/bin:/usr/bin:/bin"
+    settings = (root / "config/arbiter.env.example").read_text()
+    (root / "config/arbiter.env").write_text(settings.replace("=signet", "=mainnet"))
+    # A test vector of BIP 173, nobody's address.
+    ours, theirs = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", ADDRESS_A
+    assert r.shell(root / "bin/registry", "add", ours).returncode == 0
+    refused = r.shell(root / "bin/registry", "add", theirs)
+    assert refused.returncode == 1 and "refused" in refused.stderr, refused
+    said = r.shell(root / "bin/check").stdout
+    assert "ok    mainnet, mode onchain" in said, said
+    unit = (root / "ops/spacer-arbiter.service").read_text()
+    assert f"ExecStart={root}/bin/arbiter" in unit and "User=arbiter" not in unit, unit
+
+
+@case
+def operator_scripts(rig):
+    """Deploying, snapshots and the audit scripts work with Debian's shell."""
+    r = rig()
+    root = _deployed(r)
+
+    def audit(name, *args):
+        done = r.shell(root / "ops/audit" / name, *args)
+        assert done.returncode == 0 and not done.stderr, (name, done.stdout, done.stderr)
+        return done.stdout
+
+    assert "RUNNING (" in audit("arb-status") and "NONE" in audit("arb-status")
+    assert "0 flags" in audit("arb-anomalies").replace("1 commit at", "") or time.localtime().tm_hour < 6
+    # An edit, and the snapshot of it, also after a power cut.
+    (root / "config/ecash.yaml").write_text("ecash_allowance_sats: 7\n")
+    lock = root / ".git/index.lock"
+    lock.write_text("")
+    os.utime(lock, (time.time() - 3600,) * 2)
+    assert r.shell(root / "ops/snapshot.sh").returncode == 0
+    minute = time.strftime("%Y-%m-%d %H:%M")
+    for said in (audit("arb-today"), audit("arb-since", time.strftime("%Y-%m-%d")), audit("arb-config-only")):
+        assert "config/ecash.yaml" in said, said
+    assert "+ecash_allowance_sats: 7" in audit("arb-show", minute)
+    assert "src/" in audit("arb-deploys-only")
+    # Deploying the same again changes nothing, the operator's files least.
+    before = r.git(root, "rev-parse", "HEAD")
+    _deployed(r)
+    assert (root / "config/ecash.yaml").read_text() == "ecash_allowance_sats: 7\n"
+    assert r.git(root, "rev-parse", "HEAD") == before, r.git(root, "show", "--stat", "HEAD")
+    # Nothing is snapshotted into a clone that could be pushed.
+    r.git(root, "remote", "add", "origin", "https://example.test/spacer.git")
+    (root / "config/ecash.yaml").write_text("ecash_allowance_sats: 8\n")
+    refused = r.shell(root / "ops/snapshot.sh")
+    assert refused.returncode == 1 and "without a remote" in refused.stderr, refused
+    assert r.shell(REPO / "arbiter/ops/deploy.sh", root).returncode == 1
 
 
 @case

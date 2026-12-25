@@ -118,8 +118,10 @@ _BOLD = "\033[1m"
 _YELLOW = "\033[33m"
 _RESET = "\033[0m"
 
-# Trailing records to backfill on start (quiescent display, doc 13 §7).
+# Trailing records to backfill on start (quiescent display, doc 13 §7),
+# and how much of a log that may be large is read to find them.
 _BACKFILL = 25
+_TAIL_BYTES = 2 ** 20
 # Longest fragment before truncation with a one-char ellipsis marker.
 _FRAG = 28
 
@@ -177,6 +179,17 @@ _WARNING = f"""{_BOLD}{_YELLOW}
 """
 
 
+def _visible(text):
+    """Printable ASCII as it is, everything else as \\x1b, \\u202e and so
+    on. The petitioner chooses parts of what is shown here. An escape
+    sequence could rewrite the operator's screen, a wide or invisible
+    character could shift the columns, and a lone surrogate would end
+    the console."""
+    return "".join(
+        c if " " <= c <= "~" else c.encode("unicode_escape").decode("ascii") for c in text
+    )
+
+
 def _shorten(value, limit=_FRAG):
     s = str(value)
     return s if len(s) <= limit else s[: limit - 1] + "~"
@@ -210,6 +223,7 @@ def _hhmmss(ts):
 
 
 def _fit(text, width):
+    text = _visible(text)
     if len(text) > width:
         text = text[: width - 1] + "~"
     return text.ljust(width)
@@ -529,6 +543,8 @@ def follow(path, renderer, poll_s=0.25, once=False):
         if size < pos:
             pos = 0
             buf = ""
+        if not backfilled:
+            pos = max(0, size - _TAIL_BYTES)
         progressed = False
         if size > pos:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -782,7 +798,21 @@ if __name__ == "__main__" and os.environ.get("TUI_SMOKE") == "1":
     # and the left column's rhythm is identical whether or not any
     # secret event occurred - which is the point (hide even existence).
     assert len(lines2) == 2 * (3 + 1), ("always_pad: block-then-row per event", lines2)
-    assert sum(1 for ln in lines2 if ln.strip() == "|") == 6, ("6 blank block lines", lines2)
+    assert sum(1 for ln in lines2 if ln.strip() == _SEP.strip()) == 6, ("6 blank block lines", lines2)
+
+    # What the petitioner sends cannot move the cursor, shift a column or
+    # end the console.
+    for hostile in ("\ud800", "\x1b[2J\x1b[H", "a\nb\tc", "\u202eabc", "\u6f22" * 9, "\x9b2J"):
+        out4 = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        r4 = Renderer(out=out4, pad=2, width=WIDTH)
+        r4.feed({"ts": "2026-07-10T13:00:00Z", "event": "request_received",
+                 "payload": {"op": hostile, "handle": hostile}})
+        r4.feed({"ts": "2026-07-10T13:00:00Z", "event": "gateway_error", "payload": {"where": hostile}})
+        r4.flush_pending()
+        out4.flush()
+        shown = strip(out4.buffer.getvalue().decode()).splitlines()
+        assert [len(ln) for ln in shown] == [WIDTH] * 3, shown
+        assert all(" " <= c <= "~" for ln in shown for c in ln), shown
 
     # follow(once=True) over a real temp file: header + placement hold
     # from disk, trailing secrets flush, garbage never crashes.

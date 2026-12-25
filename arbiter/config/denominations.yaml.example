@@ -27,9 +27,9 @@
 # The arbiter ships with NO denominations.yaml: a missing file falls
 # back to the built-in DEFAULT_LADDER (privacy on with sane defaults -
 # unlike the allowance, whose missing-file default refuses everything,
-# because quantization is a privacy ENABLER, not a spend cap). A
-# malformed file also degrades to the built-in ladder (audited). To
-# change the set, copy this file to denominations.yaml and edit.
+# because quantization is a privacy ENABLER, not a spend cap). A file
+# with a typo in it allows nothing (audited). To change the set, copy
+# this file to denominations.yaml and edit.
 #
 # SPACER_DENOMINATIONS (comma-separated sat integers) overrides this
 # file, for the test harness and quick experiments.
@@ -40,16 +40,16 @@
 # Per design-docs/origin/12--2026-06-27-1337-external-value-boundary-and-scale-tradeoff.md
 # and GLOSSARY 'Quantized denominations'.
 
-# The built-in default (1-2-5 ladder, 1k sat to 1M sat). Uncomment and
-# edit to override.
-# denominations:
-#   - 1000
-#   - 2000
-#   - 5000
-#   - 10000
-#   - 20000
-#   - 50000
-#   - 100000
-#   - 200000
-#   - 500000
-#   - 1000000
+# This is the built-in ladder. Delete the lines that are too much; for a
+# first test with real money, the smallest one or two are enough.
+denominations:
+  - 1000
+  - 2000
+  - 5000
+  - 10000
+  - 20000
+  - 50000
+  - 100000
+  - 200000
+  - 500000
+  - 1000000

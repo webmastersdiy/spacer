@@ -1,0 +1,11 @@
+#!/bin/sh
+# Is this computer ready to run the arbiter? Changes nothing.
+# Reads the settings in ../config/arbiter.env, if there are any.
+set -e
+here="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$here/../config/arbiter.env" ]; then
+    set -a
+    . "$here/../config/arbiter.env"
+    set +a
+fi
+exec python3 "$here/../ops/check_host.py" "$@"

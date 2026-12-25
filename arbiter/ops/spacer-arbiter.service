@@ -1,0 +1,29 @@
+# systemd unit for the arbiter. Installing: README.md in this directory.
+
+[Unit]
+Description=Spacer arbiter
+# Every delay is measured with the clock. A Raspberry Pi starts with an
+# old time, so wait until it has the right one. That needs, once:
+#   sudo systemctl enable systemd-time-wait-sync
+Wants=time-sync.target
+After=network.target time-sync.target
+
+[Service]
+User=arbiter
+ExecStart=/opt/arbiter/bin/arbiter
+UMask=0077
+NoNewPrivileges=yes
+
+# On stop only the arbiter gets the signal, and not the node program it
+# may be waiting for. A payment that is running may finish, which can take
+# minutes.
+KillMode=mixed
+TimeoutStopSec=10min
+
+# It ends with an error when it cannot start: wrong settings, or a clock
+# that is still behind. Then try again now and then.
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

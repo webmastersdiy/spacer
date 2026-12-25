@@ -4,18 +4,7 @@
   macOS launchd reference unit for arbiter/ops/snapshot.sh.
   Per design-docs/origin/06--2026-05-24-0623-arb-auditability.md.
 
-  Install:
-    1. Replace /Users/operator/arbiter with the deployed arbiter root.
-    2. Copy to ~/Library/LaunchAgents/spacer.arbiter.snapshot.plist
-       (user agent) or /Library/LaunchDaemons/ (system daemon -
-       requires root and changes the snapshot's git committer).
-    3. launchctl load ~/Library/LaunchAgents/spacer.arbiter.snapshot.plist
-    4. Verify with arbiter/ops/audit/arb-status that a commit lands
-       within ~1 minute.
-
-  StartInterval=60 fires the loop once per minute; the snapshot.sh
-  body short-circuits when there is nothing staged so quiescent
-  minutes produce no commit (see §4).
+  Installing: README.md in this directory. deploy.sh fills in the path.
 -->
 <plist version="1.0">
 <dict>

@@ -34,3 +34,12 @@ __pycache__/
 *.db-wal
 *.db-shm
 .DS_Store
+
+# Credentials, in case one lands outside the directories above. The
+# snapshot history is no place for them.
+*.macaroon
+*.tls.cert
+tls.cert
+*.key
+*.pem
+.env

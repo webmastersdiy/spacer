@@ -85,14 +85,10 @@ def cmd_list(args):
 
 
 def main(argv=None):
-    """argparse-based dispatcher. Configures the audit log and the
-    recipient registry YAML path from the process environment (or
-    defaults). The arbiter daemon and this CLI share the same audit
-    log (O_APPEND + fsync per line is concurrency-safe within
-    PIPE_BUF) and the same destinations.yaml (the rewrite path is
-    atomic via tempfile + rename, and the in-process consume path
-    serializes via a module lock; the residual operator-vs-CLI race
-    on hand-edits is human-slow and accepted)."""
+    """argparse-based dispatcher. Works next to a running arbiter:
+    both append whole lines to the audit log, and registry.py locks
+    destinations.yaml around every change."""
+    os.umask(0o077)  # real addresses, and the audit log
     audit.configure()
     registry.configure()
     p = argparse.ArgumentParser(
@@ -188,7 +184,7 @@ if __name__ == "__main__" and os.environ.get("REGISTRY_CLI_SMOKE") == "1":
     assert rc == 1, (rc, out, err)
     assert err.startswith("refused:"), err
 
-    # Mainnet refused (no-mainnet hard rule).
+    # An address of another network than SPACER_NETWORK (default signet).
     rc, out, err = run(
         ["add", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"]
     )

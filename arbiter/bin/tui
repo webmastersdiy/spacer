@@ -1,0 +1,11 @@
+#!/bin/sh
+# The operator console (doc 13). Only on a screen the AI cannot see.
+# Reads the settings in ../config/arbiter.env, if there are any.
+set -e
+here="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$here/../config/arbiter.env" ]; then
+    set -a
+    . "$here/../config/arbiter.env"
+    set +a
+fi
+exec python3 "$here/../src/tui.py" "$@"

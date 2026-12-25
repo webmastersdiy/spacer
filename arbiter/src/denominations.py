@@ -40,8 +40,8 @@ allowance and standing approvals) -> the built-in DEFAULT_LADDER. Unlike
 the allowance (missing = 0 = refuse all), a missing denominations config
 falls back to the built-in ladder: quantization is a privacy ENABLER, so
 the fail-safe is "privacy on with sane defaults," not "refuse
-everything." A malformed config also degrades to DEFAULT_LADDER (audited)
-rather than opening the gate.
+everything." A list with a typo in it allows nothing (audited): it may
+have been written to allow less than the built-in ladder does.
 
 Stdlib only.
 """
@@ -61,11 +61,7 @@ DEFAULT_LADDER = (
     1000000,
 )
 
-DEFAULT_PATH = (
-    Path.home() / "spacer" / "arbiter" / "config" / "denominations.yaml"
-)
-
-_KEY = "denominations"
+DEFAULT_PATH = Path(__file__).resolve().parent.parent / "config" / "denominations.yaml"
 
 
 def _config_path():
@@ -73,68 +69,46 @@ def _config_path():
     return Path(raw) if raw else DEFAULT_PATH
 
 
-def _from_env():
-    """Parse SPACER_DENOMINATIONS (comma-separated sat integers), or
-    None if unset. A malformed entry drops that value; an all-bad list
-    returns None so resolution falls through to the file / default."""
-    raw = os.environ.get("SPACER_DENOMINATIONS")
-    if raw is None:
-        return None
-    out = []
-    for tok in raw.split(","):
-        tok = tok.strip()
-        if not tok:
-            continue
-        try:
-            v = int(tok)
-        except ValueError:
-            continue
-        if v > 0:
-            out.append(v)
-    return out or None
+def _parse(items):
+    """The numbers in a list of strings. Raises ValueError for anything
+    that is not a plain positive number, like the parts of 1,000."""
+    for item in items:
+        if not re.fullmatch(r"[1-9][0-9]*", item):
+            raise ValueError(f"not a plain number: {item!r}")
+    return frozenset(int(item) for item in items)
 
 
-def _from_file():
-    """Parse config/denominations.yaml, or None if absent. The file's
-    only content is the denomination list, so every positive integer in
-    it (after stripping comments) is a denomination - this reads both an
-    inline `denominations: [1000, 2000]` and a block `- 1000` list
-    without a full YAML parser. A read/parse failure audits and returns
-    None so the caller falls back to DEFAULT_LADDER."""
-    path = _config_path()
-    if not path.exists():
-        return None
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as e:
-        audit.record("denominations_read_error", {"reason": str(e)})
-        return None
-    stripped = []
-    for raw in text.splitlines():
-        idx = raw.find("#")
-        stripped.append(raw[:idx] if idx >= 0 else raw)
-    body = "\n".join(stripped)
-    m = re.search(r"\bdenominations\b\s*:", body)
-    if not m:
-        audit.record("denominations_parse_error", {"reason": "no denominations key"})
-        return None
-    values = [int(n) for n in re.findall(r"\d+", body[m.end():])]
-    values = [v for v in values if v > 0]
-    if not values:
-        audit.record("denominations_parse_error", {"reason": "no positive values"})
-        return None
-    return values
+def _file_items(text):
+    """The items of `denominations: [1000, 2000]`, or of the same key
+    with one `- 1000` per line below it. Comments and empty lines do not
+    count; anything else raises ValueError."""
+    lines = [line.split("#", 1)[0].rstrip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    if len(lines) == 1:
+        m = re.fullmatch(r"denominations:\s*\[(.*)\]", lines[0])
+        if m:
+            return [item.strip() for item in m.group(1).split(",")]
+    elif lines and lines[0] == "denominations:":
+        items = [re.fullmatch(r"\s*-\s*(\S+)", line) for line in lines[1:]]
+        if all(items):
+            return [m.group(1) for m in items]
+    raise ValueError("expected denominations: and a list of numbers")
 
 
 def allowed():
     """Return the allowed denomination set (frozenset of sat ints) for
     the active configuration. Resolution: env -> file -> DEFAULT_LADDER."""
-    values = _from_env()
-    if values is None:
-        values = _from_file()
-    if values is None:
-        values = list(DEFAULT_LADDER)
-    return frozenset(values)
+    try:
+        listed = os.environ.get("SPACER_DENOMINATIONS")
+        if listed:
+            return _parse([item.strip() for item in listed.split(",")])
+        path = _config_path()
+        if path.exists():
+            return _parse(_file_items(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as e:
+        audit.record("denominations_error", {"reason": str(e)[:200]})
+        return frozenset()
+    return frozenset(DEFAULT_LADDER)
 
 
 def is_allowed(amount_sats):
@@ -169,10 +143,12 @@ if __name__ == "__main__":
     assert not is_allowed(0) and not is_allowed(-1000)
     assert not is_allowed(None) and not is_allowed("1000") and not is_allowed(1000.0)
 
-    # --- env override wins, drops malformed tokens --------------------
-    os.environ["SPACER_DENOMINATIONS"] = "100, 300 ,900,oops,-5"
+    # --- env override wins --------------------------------------------
+    os.environ["SPACER_DENOMINATIONS"] = "100, 300 ,900"
     assert allowed() == frozenset({100, 300, 900}), allowed()
     assert is_allowed(300) and not is_allowed(1000)
+    os.environ["SPACER_DENOMINATIONS"] = "100, oops"
+    assert allowed() == frozenset()
     del os.environ["SPACER_DENOMINATIONS"]
 
     # --- file override: inline list ----------------------------------
@@ -187,9 +163,21 @@ if __name__ == "__main__":
     )
     assert allowed() == frozenset({2000, 8000, 32000}), allowed()
 
-    # --- malformed file degrades to DEFAULT_LADDER (audited) ----------
-    (work / "denominations.yaml").write_text("unrelated_key: 9\n")
-    assert allowed() == frozenset(DEFAULT_LADDER), "malformed -> default"
+    # --- the shipped example is a valid file ---------------------------
+    example = DEFAULT_PATH.with_name("denominations.yaml.example").read_text()
+    (work / "denominations.yaml").write_text(example)
+    assert allowed() and max(allowed()) <= max(DEFAULT_LADDER), allowed()
+
+    # --- a typo allows nothing (audited) -------------------------------
+    for typo in (
+        "unrelated_key: 9\n", "", "denominations: [1,000, 2000]\n",
+        "denominations: [1000, 2000\n", "denominations: [1000 2000]\n",
+        "denominations: []\n", "denominations: [1000, -5]\n",
+        "denominations:\n  - 1000\n  2000\n", "denominations:\n",
+        "denominations: [1000]\nmore: [5000000]\n",
+    ):
+        (work / "denominations.yaml").write_text(typo)
+        assert allowed() == frozenset(), typo
 
     # --- env beats file ----------------------------------------------
     (work / "denominations.yaml").write_text("denominations: [7]\n")
@@ -203,7 +191,7 @@ if __name__ == "__main__":
         for line in (work / "audit.log").read_text().splitlines()
         if line.strip()
     ]
-    assert "denominations_parse_error" in events, events
+    assert "denominations_error" in events, events
 
     import shutil
     shutil.rmtree(work, ignore_errors=True)
