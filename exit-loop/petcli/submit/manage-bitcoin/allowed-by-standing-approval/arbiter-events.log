@@ -1,8 +1,8 @@
-{"event":"gateway_start","payload":{"host":"127.0.0.1","port":59087},"ts":"2026-07-23T15:38:13Z"}
-{"event":"request_received","payload":{"amount_sats":1000,"op":"manage_bitcoin","recipient_token":"D7417C"},"ts":"2026-07-23T15:38:13Z"}
-{"event":"registry_lookup_ok","payload":{"id":1,"token":"D7417C"},"ts":"2026-07-23T15:38:13Z"}
-{"event":"standing_approval_match","payload":{"op":"manage_bitcoin","rationale":"exit-loop test rule"},"ts":"2026-07-23T15:38:13Z"}
-{"event":"decision_allow","payload":{"op":"manage_bitcoin"},"ts":"2026-07-23T15:38:13Z"}
-{"event":"action_enqueued","payload":{"handle":"1Un5_9Cqzxor6AJaXs538Q","hold_s":5.861,"op":"manage_bitcoin","ready_at":1784821099.224},"ts":"2026-07-23T15:38:13Z"}
-{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0462,"work_s":0.0038},"ts":"2026-07-23T15:38:13Z"}
-{"event":"disclosure","payload":{"body":{"handle":"1Un5_9Cqzxor6AJaXs538Q","status":"received"}},"ts":"2026-07-23T15:38:13Z"}
+{"event":"gateway_start","payload":{"host":"127.0.0.1","port":63457},"ts":"2026-12-26T01:09:51Z"}
+{"event":"request_received","payload":{"amount_sats":1000,"handle":"3b97a86f1498af399d8e22f85033843f","op":"manage_bitcoin","recipient_token":"ZHZ3W3"},"ts":"2026-12-26T01:09:51Z"}
+{"event":"registry_lookup_ok","payload":{"id":1,"token":"ZHZ3W3"},"ts":"2026-12-26T01:09:51Z"}
+{"event":"standing_approval_match","payload":{"op":"manage_bitcoin","rationale":"exit-loop test rule"},"ts":"2026-12-26T01:09:51Z"}
+{"event":"decision_allow","payload":{"op":"manage_bitcoin"},"ts":"2026-12-26T01:09:51Z"}
+{"event":"action_enqueued","payload":{"handle":"3b97a86f1498af399d8e22f85033843f","hold_s":11.767,"op":"manage_bitcoin","ready_at":1798247402.836},"ts":"2026-12-26T01:09:51Z"}
+{"event":"disclosure","payload":{"body":{"handle":"3b97a86f1498af399d8e22f85033843f","status":"received"}},"ts":"2026-12-26T01:09:51Z"}
+{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0492,"work_s":0.0008},"ts":"2026-12-26T01:09:51Z"}

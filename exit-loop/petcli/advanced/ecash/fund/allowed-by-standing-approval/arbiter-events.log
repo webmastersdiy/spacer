@@ -1,7 +1,7 @@
-{"event":"gateway_start","payload":{"host":"127.0.0.1","port":59177},"ts":"2026-07-23T15:38:32Z"}
-{"event":"request_received","payload":{"amount_sats":1000,"op":"fund_ecash"},"ts":"2026-07-23T15:38:32Z"}
-{"event":"standing_approval_match","payload":{"op":"fund_ecash","rationale":"exit-loop test rule"},"ts":"2026-07-23T15:38:32Z"}
-{"event":"decision_allow","payload":{"op":"fund_ecash"},"ts":"2026-07-23T15:38:32Z"}
-{"event":"action_enqueued","payload":{"handle":"ppdkmAlIge1eccIvebEZow","hold_s":10.197,"op":"fund_ecash","ready_at":1784821123.057},"ts":"2026-07-23T15:38:32Z"}
-{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0467,"work_s":0.0033},"ts":"2026-07-23T15:38:32Z"}
-{"event":"disclosure","payload":{"body":{"handle":"ppdkmAlIge1eccIvebEZow","status":"received"}},"ts":"2026-07-23T15:38:32Z"}
+{"event":"gateway_start","payload":{"host":"127.0.0.1","port":63956},"ts":"2026-12-26T01:10:08Z"}
+{"event":"request_received","payload":{"amount_sats":1000,"handle":"0cb859a292684c88dddb826e4ba766da","op":"fund_ecash"},"ts":"2026-12-26T01:10:08Z"}
+{"event":"standing_approval_match","payload":{"op":"fund_ecash","rationale":"exit-loop test rule"},"ts":"2026-12-26T01:10:08Z"}
+{"event":"decision_allow","payload":{"op":"fund_ecash"},"ts":"2026-12-26T01:10:08Z"}
+{"event":"action_enqueued","payload":{"handle":"0cb859a292684c88dddb826e4ba766da","hold_s":10.463,"op":"fund_ecash","ready_at":1798247419.234},"ts":"2026-12-26T01:10:08Z"}
+{"event":"disclosure","payload":{"body":{"handle":"0cb859a292684c88dddb826e4ba766da","status":"received"}},"ts":"2026-12-26T01:10:08Z"}
+{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0493,"work_s":0.0007},"ts":"2026-12-26T01:10:08Z"}

@@ -1,5 +1,5 @@
-{"event":"gateway_start","payload":{"host":"127.0.0.1","port":59113},"ts":"2026-07-23T15:38:21Z"}
-{"event":"request_received","payload":{"op":"query_channels"},"ts":"2026-07-23T15:38:21Z"}
-{"event":"decision_refuse_mode","payload":{"op":"query_channels","reason":"advanced_extension_disabled"},"ts":"2026-07-23T15:38:21Z"}
-{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0495,"work_s":0.0005},"ts":"2026-07-23T15:38:21Z"}
-{"event":"disclosure","payload":{"body":{"status":"refused"}},"ts":"2026-07-23T15:38:21Z"}
+{"event":"gateway_start","payload":{"host":"127.0.0.1","port":63622},"ts":"2026-12-26T01:09:58Z"}
+{"event":"request_received","payload":{"op":"query_channels"},"ts":"2026-12-26T01:09:58Z"}
+{"event":"decision_refuse_mode","payload":{"op":"query_channels","reason":"advanced_extension_disabled"},"ts":"2026-12-26T01:09:58Z"}
+{"event":"disclosure","payload":{"body":{"status":"refused"}},"ts":"2026-12-26T01:09:58Z"}
+{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0498,"work_s":0.0002},"ts":"2026-12-26T01:09:58Z"}
