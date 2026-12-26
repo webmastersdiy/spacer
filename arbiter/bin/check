@@ -3,9 +3,5 @@
 # Reads the settings in ../config/arbiter.env, if there are any.
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
-if [ -f "$here/../config/arbiter.env" ]; then
-    set -a
-    . "$here/../config/arbiter.env"
-    set +a
-fi
+. "$here/../ops/settings.sh"
 exec python3 "$here/../ops/check_host.py" "$@"

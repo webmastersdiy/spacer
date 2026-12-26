@@ -66,7 +66,11 @@ def cmd_list(args):
     utilization summary. Operator-facing only; never crosses the
     privacy gateway. Real addresses ARE included for operator
     triage."""
-    rows = registry.list_entries()
+    try:
+        rows = registry.list_entries()
+    except registry.RegistryError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
     if not rows:
         sys.stdout.write("(empty)\n")
     for rid, token, fmt, real, created_at, expires_at, used, consumed_by in rows:
@@ -192,10 +196,13 @@ if __name__ == "__main__" and os.environ.get("REGISTRY_CLI_SMOKE") == "1":
     assert rc == 1, (rc, out, err)
     assert err.startswith("refused:"), err
 
-    # --expires-in-days=0 still adds (already-expired entry); the
-    # operator might want a one-shot stub for testing.
-    rc, out, err = run(["add", addr, "--expires-in-days=0"])
-    assert rc == 0, (rc, out, err)
+    # A typo from a hand edit is named, with its line, by both commands.
+    healthy = tmp_yaml.read_text()
+    tmp_yaml.write_text(healthy.replace("used: false", "used:", 1))
+    for command in (["list"], ["add", addr]):
+        rc, out, err = run(command)
+        assert rc == 1 and "entry without a value for used" in err, (rc, out, err)
+    tmp_yaml.write_text(healthy)
 
     # Audit log captured both add and refusal events.
     with open(tmp_audit) as f:

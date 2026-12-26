@@ -1227,6 +1227,17 @@ def settings_file(rig):
     r.env["PATH"] = f"{r.dir}/bin:/usr/bin:/bin"
     settings = (root / "config/arbiter.env.example").read_text()
     (root / "config/arbiter.env").write_text(settings.replace("=signet", "=mainnet"))
+    # Somebody who asks for signet gets no mainnet, and no silence.
+    for command in ("arbiter", "check", "registry", "recover-ecash", "tui"):
+        mixed = r.shell(root / "bin" / command, "own")
+        assert mixed.returncode == 1 and "SPACER_NETWORK is 'signet' here and 'mainnet' in" in mixed.stderr, mixed
+    del r.env["SPACER_NETWORK"]
+    # Run as another account (sudo), they would write files that the
+    # arbiter cannot read. /usr belongs to root.
+    foreign = subprocess.run(
+        ["/bin/sh", "-c", f". {root}/ops/settings.sh"], env={**r.env, "here": "/usr/bin"}, capture_output=True, text=True,
+    )
+    assert foreign.returncode == 1 and "owner of /usr" in foreign.stderr, foreign
     # A test vector of BIP 173, nobody's address.
     ours, theirs = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", ADDRESS_A
     assert r.shell(root / "bin/registry", "add", ours).returncode == 0

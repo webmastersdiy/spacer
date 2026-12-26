@@ -95,6 +95,7 @@ WARN_UTILIZATION = 0.01
 
 # §4.7's 7-day default expiry. Operator can override at creation.
 DEFAULT_EXPIRY_DAYS = 7
+_MAX_EXPIRY_DAYS = 3650
 
 # Bound on token-collision retry. 10 consecutive collisions means the
 # namespace is unhealthy enough to require operator action; the call
@@ -656,7 +657,7 @@ def _parse(text):
     number, so operator edits that drift from the schema land an
     error the operator can correct."""
     entries = []
-    current = None
+    current, first = None, 0  # the entry being read, and its first line
     for lineno, line in enumerate(text.splitlines(), start=1):
         # Strip comments and trailing whitespace on bare lines. Quoted
         # scalars are handled inside _parse_scalar so a '#' inside a
@@ -670,8 +671,8 @@ def _parse(text):
             continue
         if stripped.startswith("- "):
             if current is not None:
-                entries.append(_finalize_entry(current, lineno))
-            current = {}
+                entries.append(_finalize_entry(current, first))
+            current, first = {}, lineno
             kv_line = stripped[2:]
             _ingest_kv(current, kv_line, lineno)
         elif stripped.startswith("  ") and current is not None:
@@ -682,7 +683,7 @@ def _parse(text):
                 f"got {line!r}"
             )
     if current is not None:
-        entries.append(_finalize_entry(current, lineno))
+        entries.append(_finalize_entry(current, first))
     return entries
 
 
@@ -702,34 +703,38 @@ def _ingest_kv(target, kv_line, lineno):
 def _finalize_entry(raw, lineno):
     """Validate a parsed entry has every required field, normalize the
     timestamp strings to epoch floats, and return the canonical dict
-    used by the in-memory cache."""
-    missing = [k for k in _FIELDS if k not in raw]
+    used by the in-memory cache. No guessing: a blank `used:` could be a
+    destination that was paid already. lineno is where the entry
+    begins."""
+    missing = [k for k in _FIELDS if k not in raw or (raw[k] is None and k != "consumed_by")]
     if missing:
         raise ValueError(
-            f"line {lineno}: entry missing fields {missing!r}"
+            f"line {lineno}: entry without a value for {', '.join(missing)}"
         )
-    out = {}
-    out["id"] = int(raw["id"])
+    if type(raw["id"]) is not int or type(raw["used"]) is not bool:
+        raise ValueError(f"line {lineno}: id must be a number, used must be true or false")
+    out = {"id": raw["id"], "used": raw["used"]}
     out["token"] = str(raw["token"])
     out["real"] = str(raw["real"])
     out["format"] = str(raw["format"])
     # Timestamps: stored as ISO strings in YAML, kept as epoch floats
     # in memory so the audit log payloads and the list_entries() tuple
     # shape match the pre-migration SQLite contract.
-    out["created_at"] = _epoch_from_iso(str(raw["created_at"]))
-    out["expires_at"] = _epoch_from_iso(str(raw["expires_at"]))
-    out["used"] = bool(raw["used"])
+    for key in ("created_at", "expires_at"):
+        try:
+            out[key] = _epoch_from_iso(str(raw[key]))
+        except ValueError as e:
+            raise ValueError(f"line {lineno}: {key}: {e}")
     cb = raw["consumed_by"]
     out["consumed_by"] = None if cb is None else str(cb)
     return out
 
 
-def _file_stamp():
+def _file_stamp(st):
     """What tells one version of the file from the next. The time alone
     is not enough: Linux file times move in steps of a few
     milliseconds, and two writes can fall into one step. Every rewrite
     creates a new file, so the inode number differs."""
-    st = _path.stat()
     return (st.st_mtime_ns, st.st_ino, st.st_size)
 
 
@@ -740,7 +745,7 @@ def _reload():
     read or parsed. Caller holds _lock."""
     global _entries, _stamp
     try:
-        stamp = _file_stamp()
+        stamp = _file_stamp(_path.stat())
         if stamp != _stamp:
             _entries = _parse(_path.read_text(encoding="utf-8"))
             _stamp = stamp
@@ -804,6 +809,9 @@ def _persist(entries):
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+            # Of this file, and not of whatever has this name after the
+            # rename: the operator may be saving an edit right now.
+            stamp = _file_stamp(os.fstat(f.fileno()))
         os.replace(tmp_path, _path)
         # The rename is on disk only once the directory is.
         directory = os.open(_path.parent, os.O_RDONLY)
@@ -819,7 +827,7 @@ def _persist(entries):
         raise
     # Remember our own write so the next read does not reload it.
     _entries = list(entries)
-    _stamp = _file_stamp()
+    _stamp = stamp
 
 
 # === Errors and public API ===========================================
@@ -863,6 +871,8 @@ def add(real, expires_in_days=DEFAULT_EXPIRY_DAYS):
         raise RegistryError(
             "this invoice does not say how much it asks for; ask for one that does"
         )
+    if not 0 < expires_in_days <= _MAX_EXPIRY_DAYS:
+        raise RegistryError(f"it can expire in 1 to {_MAX_EXPIRY_DAYS} days")
     now = time.time()
     expires = now + float(expires_in_days) * 86400.0
     with _writing():
@@ -1099,6 +1109,7 @@ def list_entries():
 
 if __name__ == "__main__":
     import json
+    import re
     import sys
 
     tmp_audit = Path(tempfile.gettempdir()) / "arbiter-registry-smoke.log"
@@ -1425,9 +1436,17 @@ if __name__ == "__main__":
     assert status == "unknown", status
 
     # --- Expiry path -------------------------------------------------
-    rid2, token2 = add(addr, expires_in_days=0)
+    rid2, token2 = add(addr, expires_in_days=1e-9)
+    time.sleep(0.001)
     status, _, _ = lookup(token2)
     assert status == "expired", status
+    # A year with five digits is one that nothing here can read again.
+    for days in (0, -1, 2999999):
+        try:
+            add(addr, expires_in_days=days)
+        except RegistryError:
+            continue
+        raise AssertionError(f"an entry that expires in {days} days")
 
     # --- Anomalous: corrupt a stored address -------------------------
     rid3, token3 = add(addr)
@@ -1448,6 +1467,14 @@ if __name__ == "__main__":
     tmp_yaml.write_text(healthy + "this is not a destination\n")
     assert lookup(edited_token)[0] == "unreadable"
     assert consume(edited_token, edited_addr, "h") is False
+    # The same for a value that is gone or not clear. A blank `used:`
+    # once stood for "not used".
+    for key, wrong in (("id", ""), ("id", "one"), ("used", ""), ("used", "no"), ("expires_at", "soon"), ("token", "")):
+        damaged, n = re.subn(rf"^(- |  ){key}: .*$", rf"\g<1>{key}: {wrong}", healthy, count=1, flags=re.M)
+        assert n == 1, key
+        tmp_yaml.write_text(damaged)
+        assert lookup(edited_token)[0] == "unreadable", (key, wrong)
+        assert consume(edited_token, edited_addr, "h") is False, (key, wrong)
     try:
         add(addr)
         raise AssertionError("add must not overwrite a file it cannot read")
