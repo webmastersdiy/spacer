@@ -1,0 +1,7 @@
+#!/bin/sh
+# Get eCash back that got lost on its way: recover-ecash <handle>, or own.
+# Reads the settings in ../config/arbiter.env, if there are any.
+set -e
+here="$(cd "$(dirname "$0")" && pwd)"
+. "$here/../ops/settings.sh"
+exec python3 "$here/../ops/recover_ecash.py" "$@"

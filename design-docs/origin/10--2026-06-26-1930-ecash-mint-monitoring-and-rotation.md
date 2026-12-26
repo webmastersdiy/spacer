@@ -97,10 +97,10 @@ most signals come **free, in-band**, with no new mint-facing footprint.
 
 | # | Signal | Indicates | Source | Severity |
 |---|---|---|---|---|
-| M1 | **Melt fails to settle** (the "pending exit-0" trap: `cashu pay` returns 0 while the LN payment is only pending; real settlement needs the "Invoice paid"/preimage line) | rug / insolvency / freeze | passive - every defund already checks this (findings §1.2) | **CRITICAL** |
+| M1 | **Melt fails to settle** (the "pending exit-0" trap: `cashu pay` returns 0 while the LN payment is only pending; real settlement needs the "Invoice paid"/preimage line) | rug / insolvency / freeze | passive - every melt already checks this against our own node (`ecash_melt_failed`) | **CRITICAL** |
 | M2 | **DLEQ verification failure** on received proofs | equivocation / counterfeit float | passive - verification is on by default for DLEQ-bearing tokens (findings §1; doc 07 §2) | **CRITICAL** |
 | M3 | **Quote / mint-leg failure or timeout** (quote refused, blinded-output submission errors, mint unreachable) | freeze / downtime / liveness | passive (during fund) + optional active probe (§4) | HIGH |
-| M4 | **Fee drift** - input fee appears where there was none, or the melt-reserve overrun grows beyond the conservative pre-estimate | economic degradation | passive - executor already records `ln_routing_fee_msat` / `credited_sats` (findings §2) | MED |
+| M4 | **Fee drift** - input fee appears where there was none, or the melt-reserve overrun grows beyond the conservative pre-estimate | economic degradation | passive - the ledger counts what left our node and what came back (doc 07 §8) | MED |
 | M5 | **Keyset / pubkey rotation cadence anomaly** (rotation faster than a configured expectation; pubkey change) | instability; anonymity-set collapse (doc 07 §6 T6) | active - `cashu info` / `/v1/info`, already captured per run (findings §6) | MED |
 | M6 | **Version churn** | informational; pairs with M5 to read mint operational health | active - `/v1/info` | LOW |
 
@@ -109,15 +109,13 @@ traffic data (doc 07 §10.1). Solvency is inferred only *indirectly* from M1 (a 
 melts; repeated melt failure is the solvency proxy). This doc does not pretend to a direct solvency
 oracle a bearer-ecash mint does not provide.
 
-**Parsing contract (build-time, not runtime).** M1 depends on parsing the cashu CLI's stdout - the
-"Invoice paid" / preimage line that distinguishes a settled melt from the pending-exit-0 trap - and
-M2 depends on DLEQ verification being **on** in the wallet. Both are silent-failure surfaces: a CLI
-output-format change breaks M1's parse, and a DLEQ-verification regression blinds M2, with no runtime
-error in either case. This doc therefore **requires a build-time contract test**: the arbiter build
-compiles the pinned cashu CLI and asserts (a) it still emits the exact strings M1 parses and (b) DLEQ
-verification is enabled (the §8 keystone). Drift or a DLEQ regression then fails the **build**, not
-M1 / M2 silently at runtime. The test *mechanics* live in the implementation doc (§10); the
-*requirement* is load-bearing design and lives here.
+**CLI contract (build-time, not runtime).** Whether a melt settled is a question for our own LND, never
+for the cashu CLI's text (a pending melt exits 0 too). But the text still carries quote ids and tokens,
+and M2 depends on DLEQ verification being **on** in the wallet: a regression there blinds M2 without any
+runtime error. This doc therefore **requires a build-time contract test**: with the pinned cashu CLI,
+(a) a fund and a defund go through and (b) DLEQ verification is enabled (the §8 keystone). Drift or a
+DLEQ regression then fails the **build**, not M1 / M2 silently at runtime. The test *mechanics* live in
+the implementation doc (§10); the *requirement* is load-bearing design and lives here.
 
 ---
 
@@ -245,7 +243,7 @@ running multiple mints.
 - **DLEQ-detection dependency:** M2 relies on the wallet (nutshell) verifying DLEQ at receive. If
   that verification regresses, equivocation goes undetected. This dependency is load-bearing, so it is
   **asserted at build time, not assumed** - the build-time contract test (§3) fails the build if DLEQ
-  verification is off, the same gate that pins M1's stdout-parsing contract. (Mechanics: impl doc, §10.)
+  verification is off. (Mechanics: impl doc, §10.)
 - **Threshold leakage:** if monitoring state or thresholds become AI-readable, the AI (or a
   colluding mint) tunes behavior to stay just under them. Keep monitoring state arbiter-local (§4).
 - **Detection latency vs allowance:** the loss on a rug is (new float funded between the mint going

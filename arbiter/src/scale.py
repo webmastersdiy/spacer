@@ -26,9 +26,10 @@ entry):
   real grew to 150k but active tier is still T0, presented = 150k).
   This is acceptable per the GLOSSARY entry.
 
-The arbiter is single-process and single-threaded by design (§4.1,
-gateway.serve()), so the singleton scale_state row is read-modify-
-written without explicit locking; SQLite's WAL serializes writers.
+Every read op has a cloak of its own. The on-chain balance and the
+channel capacity are different amounts: with one cloak for both, each
+would pull it to its own tier, and the values would flip between two
+scales and give the factor away.
 
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §4.1, §4.3,
 §6, and GLOSSARY 'Scale cloaking'.
@@ -62,13 +63,11 @@ _TEST_TRANSITION_MAX_S = 15.0
 # T2 [1M, 10M), ... by powers of 10.
 _T0_CEILING = 100_000
 
-# Singleton-row table. The wallet has exactly one active cloak state
-# at any moment. The id=1 CHECK + PRIMARY KEY makes a second insert
-# impossible at the schema level; present() and seed_for_test() always
-# read-modify-write through INSERT OR REPLACE / UPDATE.
+# One row per read op, with its active cloak state. (scale_state, the
+# table of older versions, had one row for everything. It is not read.)
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS scale_state (
-    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+CREATE TABLE IF NOT EXISTS scale_by_op (
+    op                  TEXT PRIMARY KEY,
     active_tier         INTEGER NOT NULL,
     active_scale        REAL NOT NULL,
     target_tier         INTEGER,
@@ -137,15 +136,15 @@ def _pick_transition_delay_s():
     """Pick a transition delay. Test-mode 5-15s, matching timing.py's
     action / result bands. Production needs a multi-day randomized
     delay (GLOSSARY) and is gated upstream by _require_test_mode()."""
-    return random.uniform(_TEST_TRANSITION_MIN_S, _TEST_TRANSITION_MAX_S)
+    return random.SystemRandom().uniform(_TEST_TRANSITION_MIN_S, _TEST_TRANSITION_MAX_S)
 
 
-def _read_state(conn):
-    """Return the singleton scale_state row as a dict, or None if the
+def _read_state(conn, op):
+    """Return the cloak state of one op as a dict, or None if the
     row has not been initialized yet."""
     row = conn.execute(
         "SELECT active_tier, active_scale, target_tier, target_scale, "
-        "transition_due_at FROM scale_state WHERE id = 1"
+        "transition_due_at FROM scale_by_op WHERE op = ?", (op,)
     ).fetchone()
     if row is None:
         return None
@@ -158,21 +157,22 @@ def _read_state(conn):
     }
 
 
-def _init_state(conn, real_sats):
-    """Initialize the singleton scale_state row for a wallet whose
-    current real total is real_sats. Picks the natural tier and the
+def _init_state(conn, op, real_sats):
+    """Initialize the row of an op whose current real total is
+    real_sats. Picks the natural tier and the
     deterministic test-mode scale. Audit-logs scale_tier_init."""
     tier = _tier_for(real_sats)
     scale = _test_scale_for(tier)
     now = time.time()
     conn.execute(
-        "INSERT INTO scale_state "
-        "(id, active_tier, active_scale, target_tier, target_scale, "
+        "INSERT INTO scale_by_op "
+        "(op, active_tier, active_scale, target_tier, target_scale, "
         "transition_due_at, created_at, updated_at) "
-        "VALUES (1, ?, ?, NULL, NULL, NULL, ?, ?)",
-        (tier, scale, now, now),
+        "VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?)",
+        (op, tier, scale, now, now),
     )
     audit.record("scale_tier_init", {
+        "op": op,
         "tier": tier,
         "scale": scale,
         "real_sats": real_sats,
@@ -186,18 +186,19 @@ def _init_state(conn, real_sats):
     }
 
 
-def _schedule_transition(conn, st, real_sats, target_tier):
+def _schedule_transition(conn, op, st, real_sats, target_tier):
     """Schedule a tier shift to target_tier with the test-mode delay.
-    Updates the singleton row's target_* + transition_due_at columns
+    Updates the row's target_* + transition_due_at columns
     and audit-logs scale_tier_shift_scheduled."""
     target_scale = _test_scale_for(target_tier)
     due_at = time.time() + _pick_transition_delay_s()
     conn.execute(
-        "UPDATE scale_state SET target_tier = ?, target_scale = ?, "
-        "transition_due_at = ?, updated_at = ? WHERE id = 1",
-        (target_tier, target_scale, due_at, time.time()),
+        "UPDATE scale_by_op SET target_tier = ?, target_scale = ?, "
+        "transition_due_at = ?, updated_at = ? WHERE op = ?",
+        (target_tier, target_scale, due_at, time.time(), op),
     )
     audit.record("scale_tier_shift_scheduled", {
+        "op": op,
         "active_tier": st["active_tier"],
         "active_scale": st["active_scale"],
         "target_tier": target_tier,
@@ -211,7 +212,7 @@ def _schedule_transition(conn, st, real_sats, target_tier):
     return st
 
 
-def _apply_transition(conn, st, real_sats):
+def _apply_transition(conn, op, st, real_sats):
     """Apply a pending tier shift: copy target_* over active_*, clear
     target_*, audit-log scale_tier_shift_applied with the presented
     value before and after the flip (computed against the current
@@ -223,12 +224,13 @@ def _apply_transition(conn, st, real_sats):
     presented_before = int(real_sats * prev_scale)
     presented_after = int(real_sats * new_scale)
     conn.execute(
-        "UPDATE scale_state SET active_tier = ?, active_scale = ?, "
+        "UPDATE scale_by_op SET active_tier = ?, active_scale = ?, "
         "target_tier = NULL, target_scale = NULL, "
-        "transition_due_at = NULL, updated_at = ? WHERE id = 1",
-        (new_tier, new_scale, time.time()),
+        "transition_due_at = NULL, updated_at = ? WHERE op = ?",
+        (new_tier, new_scale, time.time(), op),
     )
     audit.record("scale_tier_shift_applied", {
+        "op": op,
         "prev_tier": prev_tier,
         "prev_scale": prev_scale,
         "new_tier": new_tier,
@@ -246,10 +248,11 @@ def _apply_transition(conn, st, real_sats):
     return st
 
 
-def present(real_sats):
-    """Return the cloaked presentation value for a real satoshi total.
+def present(op, real_sats):
+    """Return the cloaked presentation value for the real satoshi total
+    behind one read op.
 
-    Reads (and lazily initializes) the singleton cloak state. If a
+    Reads (and lazily initializes) the op's cloak state. If a
     pending transition is past its due_at, applies it atomically. If
     the natural tier of real_sats differs from the active tier and no
     transition is pending, schedules one. Returns int(real_sats *
@@ -258,26 +261,26 @@ def present(real_sats):
     _require_test_mode()
     real_sats = int(real_sats)
     with state.connect() as conn:
-        st = _read_state(conn)
+        st = _read_state(conn, op)
         if st is None:
-            st = _init_state(conn, real_sats)
+            st = _init_state(conn, op, real_sats)
         elif (
             st["target_tier"] is not None
             and st["transition_due_at"] is not None
             and st["transition_due_at"] <= time.time()
         ):
-            st = _apply_transition(conn, st, real_sats)
+            st = _apply_transition(conn, op, st, real_sats)
         natural_tier = _tier_for(real_sats)
         if (
             natural_tier != st["active_tier"]
             and st["target_tier"] is None
         ):
-            st = _schedule_transition(conn, st, real_sats, natural_tier)
+            st = _schedule_transition(conn, op, st, real_sats, natural_tier)
     return int(real_sats * st["active_scale"])
 
 
-def seed_for_test(active_tier, active_scale, target_tier, target_scale, due_at):
-    """Direct write of the singleton scale_state row for test fixtures.
+def seed_for_test(op, active_tier, active_scale, target_tier, target_scale, due_at):
+    """Direct write of one op's cloak state for test fixtures.
     Bypasses present()'s init / schedule / apply logic; used by the
     exit-loop runner to set up transition-pending and
     transition-applied variants. NOT a petitioner-reachable path.
@@ -288,11 +291,11 @@ def seed_for_test(active_tier, active_scale, target_tier, target_scale, due_at):
     now = time.time()
     with state.connect() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO scale_state "
-            "(id, active_tier, active_scale, target_tier, target_scale, "
+            "INSERT OR REPLACE INTO scale_by_op "
+            "(op, active_tier, active_scale, target_tier, target_scale, "
             "transition_due_at, created_at, updated_at) "
-            "VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
-            (active_tier, active_scale, target_tier, target_scale, due_at, now, now),
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (op, active_tier, active_scale, target_tier, target_scale, due_at, now, now),
         )
 
 
@@ -323,10 +326,12 @@ if __name__ == "__main__":
     assert _tier_for(50_000_000) == 3
     assert _tier_for(500_000_000) == 4
 
+    OP = "query_balance"
+
     # First present() on a T0 wallet: init only, no transition.
-    assert present(50_000) == 50_000
+    assert present(OP, 50_000) == 50_000
     with state.connect() as c:
-        st = _read_state(c)
+        st = _read_state(c, OP)
     assert st == {
         "active_tier": 0,
         "active_scale": 1.0,
@@ -338,9 +343,9 @@ if __name__ == "__main__":
     # Wallet grew to 150k: schedules a transition to T1. Presented
     # value uses the OLD scale (T0 / 1.0) since the transition is not
     # yet due. drift > range: 150_000 > 100_000 is acceptable.
-    assert present(150_000) == 150_000
+    assert present(OP, 150_000) == 150_000
     with state.connect() as c:
-        st = _read_state(c)
+        st = _read_state(c, OP)
     assert st["active_tier"] == 0 and st["active_scale"] == 1.0
     assert st["target_tier"] == 1 and st["target_scale"] == 0.1
     assert st["transition_due_at"] is not None
@@ -348,20 +353,20 @@ if __name__ == "__main__":
 
     # Second present() before due_at: no new schedule (target already
     # set), still presents at the old scale, due_at unchanged.
-    assert present(160_000) == 160_000
+    assert present(OP, 160_000) == 160_000
     with state.connect() as c:
-        st2 = _read_state(c)
+        st2 = _read_state(c, OP)
     assert st2["transition_due_at"] == due_at, "due_at must not be re-rolled"
 
     # Rewind due_at to the past; next present() applies the transition.
     with state.connect() as c:
         c.execute(
-            "UPDATE scale_state SET transition_due_at = ? WHERE id = 1",
+            "UPDATE scale_by_op SET transition_due_at = ?",
             (time.time() - 1.0,),
         )
-    assert present(150_000) == 15_000   # 150k * 0.1
+    assert present(OP, 150_000) == 15_000   # 150k * 0.1
     with state.connect() as c:
-        st3 = _read_state(c)
+        st3 = _read_state(c, OP)
     assert st3["active_tier"] == 1 and st3["active_scale"] == 0.1
     assert st3["target_tier"] is None
     assert st3["transition_due_at"] is None
@@ -369,35 +374,46 @@ if __name__ == "__main__":
     # Seed-and-apply path used by exit-loop fixtures: precondition
     # seeds a past-due transition; present() applies on first call.
     with state.connect() as c:
-        c.execute("DELETE FROM scale_state")
-    seed_for_test(0, 1.0, 1, 0.1, time.time() - 5.0)
-    assert present(150_000) == 15_000
+        c.execute("DELETE FROM scale_by_op")
+    seed_for_test(OP, 0, 1.0, 1, 0.1, time.time() - 5.0)
+    assert present(OP, 150_000) == 15_000
     with state.connect() as c:
-        st4 = _read_state(c)
+        st4 = _read_state(c, OP)
     assert st4["active_tier"] == 1
 
     # Seed a future-due transition: present() must NOT apply, must use
     # the active (old) scale.
     with state.connect() as c:
-        c.execute("DELETE FROM scale_state")
+        c.execute("DELETE FROM scale_by_op")
     far_future = time.time() + 3600.0
-    seed_for_test(0, 1.0, 1, 0.1, far_future)
-    assert present(150_000) == 150_000
+    seed_for_test(OP, 0, 1.0, 1, 0.1, far_future)
+    assert present(OP, 150_000) == 150_000
     with state.connect() as c:
-        st5 = _read_state(c)
+        st5 = _read_state(c, OP)
     assert st5["transition_due_at"] == far_future, "pending must not be applied early"
+
+    # Two amounts in different tiers do not disturb each other.
+    with state.connect() as c:
+        c.execute("DELETE FROM scale_by_op")
+    for _ in range(3):
+        assert present(OP, 50_000) == 50_000
+        assert present("query_channels", 550_000) == 55_000
+        with state.connect() as c:
+            assert c.execute(
+                "SELECT COUNT(*) FROM scale_by_op WHERE target_tier IS NOT NULL"
+            ).fetchone() == (0,), "no shift may be pending"
 
     # Production mode raises uniformly.
     del os.environ["SPACER_SCALE_MODE"]
     raised = False
     try:
-        present(100_000)
+        present(OP, 100_000)
     except NotImplementedError:
         raised = True
     assert raised, "production must raise"
     raised = False
     try:
-        seed_for_test(0, 1.0, None, None, None)
+        seed_for_test(OP, 0, 1.0, None, None, None)
     except NotImplementedError:
         raised = True
     assert raised, "seed_for_test must also be production-blocked"

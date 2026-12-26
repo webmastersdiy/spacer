@@ -67,6 +67,7 @@ enumerate it.
 import argparse
 import json
 import os
+import secrets
 import subprocess
 import sys
 
@@ -123,21 +124,32 @@ def _add_endpoint_flags(parser):
     )
 
 
-def _do_submit_manage_bitcoin(args):
+def _add_handle_flag(parser):
+    parser.add_argument(
+        "--handle",
+        default=None,
+        help=(
+            "32 hex digits that name this request (default: new random "
+            "ones). To send the same request again after a "
+            "_petcli_transport_error, give the _petcli_handle from there"
+        ),
+    )
+
+
+def _submit_write(args, op, **params):
+    """Send a state-changing request under a handle that is made here and
+    not by the arbiter: when the answer gets lost, the AI still knows it,
+    and the same request can go out again without counting twice."""
+    handle = args.handle or secrets.token_hex(16)
     response = protocol.submit(
-        op="manage_bitcoin",
-        # Wire field is `recipient_token`: the arbiter's privacy gateway
-        # resolves it through the recipient address registry (§4.7). The
-        # CLI flag stays `--to-token` for operator brevity; the rename
-        # happens here, on the wire boundary.
-        params={
-            "recipient_token": args.to_token,
-            "amount_sats": args.amount_sats,
-        },
+        op=op,
+        params={**params, "handle": handle},
         host=args.host,
         port=args.port,
         timeout_s=args.timeout_s,
     )
+    if "_petcli_transport_error" in response:
+        response["_petcli_handle"] = handle
     # Stamp the local upper-bound estimate alongside the arbiter
     # response. Doing this on every state-changing submit gives the
     # AI a single point at which it sees both the handle and the
@@ -150,6 +162,16 @@ def _do_submit_manage_bitcoin(args):
     _emit(response)
 
 
+def _do_submit_manage_bitcoin(args):
+    # Wire field is `recipient_token`: the arbiter's privacy gateway
+    # resolves it through the recipient address registry (§4.7). The
+    # CLI flag stays `--to-token` for operator brevity; the rename
+    # happens here, on the wire boundary.
+    _submit_write(
+        args, "manage_bitcoin", recipient_token=args.to_token, amount_sats=args.amount_sats,
+    )
+
+
 def _do_advanced_manage_lightning(args):
     # Lightning send: an advanced-extension command. The wire op is the
     # same manage_lightning the gateway has always routed; only the petcli
@@ -157,25 +179,11 @@ def _do_advanced_manage_lightning(args):
     # this at the mode gate, but the refusal is deferred: the AI sees the
     # same received-ack a gate-passed write returns, and the refusal
     # surfaces on a later result poll - the extension's on/off state is
-    # not a submit-time signal.
-    response = protocol.submit(
-        op="manage_lightning",
-        # Same wire-field convention as manage-bitcoin above: the CLI
-        # exposes `--to-token` for brevity, the wire body carries
-        # `recipient_token` because that is what the gateway's
-        # pseudonymize-inbound step looks for.
-        params={
-            "recipient_token": args.to_token,
-            "amount_msats": args.amount_msats,
-        },
-        host=args.host,
-        port=args.port,
-        timeout_s=args.timeout_s,
+    # not a submit-time signal. Same wire-field convention as
+    # manage-bitcoin above.
+    _submit_write(
+        args, "manage_lightning", recipient_token=args.to_token, amount_msats=args.amount_msats,
     )
-    response["_petcli_estimate_window_s"] = (
-        estimate.action_plus_result_window_s()
-    )
-    _emit(response)
 
 
 def _do_advanced_ecash_fund(args):
@@ -185,17 +193,7 @@ def _do_advanced_ecash_fund(args):
     # amount. The arbiter honors this under SPACER_MODE=ecash only and
     # gates it on the allowance cap and standing approvals; any other
     # mode refuses uniformly.
-    response = protocol.submit(
-        op="fund_ecash",
-        params={"amount_sats": args.amount_sats},
-        host=args.host,
-        port=args.port,
-        timeout_s=args.timeout_s,
-    )
-    response["_petcli_estimate_window_s"] = (
-        estimate.action_plus_result_window_s()
-    )
-    _emit(response)
+    _submit_write(args, "fund_ecash", amount_sats=args.amount_sats)
 
 
 def _do_advanced_ecash_defund(args):
@@ -203,17 +201,7 @@ def _do_advanced_ecash_defund(args):
     # defund_ecash). The request body carries the serialized cashuB
     # token being returned; the arbiter swap-claims and melts it at
     # execution time. Like fund, ecash-mode only.
-    response = protocol.submit(
-        op="defund_ecash",
-        params={"token": args.token},
-        host=args.host,
-        port=args.port,
-        timeout_s=args.timeout_s,
-    )
-    response["_petcli_estimate_window_s"] = (
-        estimate.action_plus_result_window_s()
-    )
-    _emit(response)
+    _submit_write(args, "defund_ecash", token=args.token)
 
 
 def _run_local_cashu(cashu_args):
@@ -238,6 +226,7 @@ def _run_local_cashu(cashu_args):
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,  # nobody is there to answer a question
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -248,6 +237,9 @@ def _run_local_cashu(cashu_args):
             "_petcli_local": True,
             "error": f"cashu binary not found: {bin_path}",
         })
+        return
+    except OSError as e:
+        _emit({"_petcli_local": True, "error": f"cannot run cashu: {e}"})
         return
     except subprocess.TimeoutExpired:
         _emit({
@@ -268,15 +260,15 @@ def _do_advanced_ecash_balance(args):
 
 
 def _do_advanced_ecash_send(args):
-    # -y: no operator sits at the wallet's stdin (the AI drives petcli
+    # --yes: no operator sits at the wallet's stdin (the AI drives petcli
     # programmatically), so nutshell's interactive confirmation would
     # block forever - the petitioner-side mirror of the arbiter
-    # wrapper's rule (arbiter/src/ecash.py send()).
+    # wrapper's rule (arbiter/src/ecash.py _run()).
     # -d: embed DLEQ proofs in the serialized token. Doc 07 §2 makes
     # DLEQ mandatory in BOTH wallets; without it a token handed back
     # across the custody boundary (defund) carries nothing the
     # receiving wallet can verify offline.
-    _run_local_cashu(["send", "-y", "-d", args.amount_sats])
+    _run_local_cashu(["--yes", "send", "-d", args.amount_sats])
 
 
 def _do_advanced_ecash_receive(args):
@@ -366,8 +358,16 @@ def _build_parser():
             "submission returns an opaque handle synchronously. Every "
             "AI-observable consequence (on-chain visibility, result "
             "knowledge) is deferred by the timing layer (§3, §4.6); "
-            "use `petcli result poll <handle>` to check for the "
-            "eventual outcome."
+            "use `petcli result poll --handle <handle>` to check for the "
+            "eventual outcome. "
+            "Only amounts from a short ladder of round numbers are "
+            "accepted, by default 1000, 2000, 5000, 10000 and so on up to "
+            "1000000 sats. "
+            "After a _petcli_transport_error the arbiter may have received "
+            "the request all the same. Send exactly the same one again, "
+            "with --handle and the _petcli_handle from that answer, until "
+            "the arbiter acknowledges it: it counts only once, however "
+            "often it arrives. A new handle makes a new request."
         ),
     )
     submit_sub = submit_p.add_subparsers(dest="submit_op", metavar="<op>")
@@ -389,6 +389,7 @@ def _build_parser():
     sb.add_argument(
         "--amount-sats", required=True, type=int, help="amount in satoshis"
     )
+    _add_handle_flag(sb)
     _add_endpoint_flags(sb)
     sb.set_defaults(func=_do_submit_manage_bitcoin)
 
@@ -413,7 +414,9 @@ def _build_parser():
         description=(
             "Return the node's balance summary. Numeric values are "
             "banded by the privacy gateway before they leave the "
-            "arbiter (§6, banding)."
+            "arbiter (§6, banding), and refreshed on a schedule of "
+            "their own. A balance does not show whether a payment went "
+            "through: `petcli result poll` does."
         ),
     )
     _add_endpoint_flags(qb)
@@ -427,9 +430,9 @@ def _build_parser():
             "Pull-only access to the result registry (§4.8). A poll "
             "returns either the result for the given handle or "
             "'not yet'. There is no in-progress state. The privacy "
-            "gateway throttles polls for the same handle to a "
-            "10-minute floor; faster cadences reveal nothing the "
-            "10-minute cadence would not."
+            "gateway answers at most one poll for the same handle every "
+            "10 minutes (every 10 seconds when the arbiter is in test "
+            "mode); in between, every poll gets 'not yet'."
         ),
     )
     result_sub = result_p.add_subparsers(dest="result_op", metavar="<op>")
@@ -440,8 +443,15 @@ def _build_parser():
         help="check for a result against a handle",
         description=(
             "Poll the result registry for a given handle. Returns "
-            "the final filtered result (success or rejection) or "
-            "'not yet'. Subject to the 10-minute poll floor (§4.8)."
+            "not_yet, or the final result with one of these outcomes. "
+            "sent, funded, defunded: done. "
+            "failed: nothing was paid. The arbiter never says why (§4.7). "
+            "unknown: the arbiter was interrupted and cannot tell "
+            "whether the money moved; ask the operator, do not try again. "
+            "An outcome can be fetched again for a day. "
+            "Every handle gets an outcome, but when the arbiter's node is "
+            "down that can take an hour longer than the estimated window: "
+            "keep polling, and do not take not_yet for a failure."
         ),
     )
     rp.add_argument(
@@ -533,6 +543,7 @@ def _build_parser():
         type=int,
         help="amount in millisatoshis",
     )
+    _add_handle_flag(asl)
     _add_endpoint_flags(asl)
     asl.set_defaults(func=_do_advanced_manage_lightning)
 
@@ -570,8 +581,10 @@ def _build_parser():
             "additionally bounded by the operator's eCash allowance). "
             "balance/send/receive/info operate the local bearer "
             "wallet directly - they shell out to the petitioner-side "
-            "cashu CLI (env PETCLI_CASHU_BIN) and never touch the "
-            "arbiter."
+            "cashu CLI (env PETCLI_CASHU_BIN; nutshell 0.21.0, like the "
+            "arbiter's) and never touch the arbiter. Set MINT_URL to the "
+            "operator's mint: without it that CLI turns to a mint of its "
+            "own choice."
         ),
     )
     ecash_sub = ecash_p.add_subparsers(dest="ecash_op", metavar="<op>")
@@ -586,13 +599,16 @@ def _build_parser():
             "float, via the arbiter's full write pipeline (allowance "
             "cap, standing approvals / HITL, action+result delays). "
             "The serialized token arrives later via `petcli result "
-            "poll`. eCash extension: refused uniformly unless the "
-            "arbiter runs SPACER_MODE=ecash."
+            "poll`. After a _petcli_transport_error, send the same "
+            "request again with --handle: a new one would pay a second "
+            "time. eCash extension: refused uniformly "
+            "unless the arbiter runs SPACER_MODE=ecash."
         ),
     )
     ef.add_argument(
         "--amount-sats", required=True, type=int, help="amount in satoshis"
     )
+    _add_handle_flag(ef)
     _add_endpoint_flags(ef)
     ef.set_defaults(func=_do_advanced_ecash_fund)
 
@@ -601,9 +617,12 @@ def _build_parser():
         help="return float value to the operator wallet (arbiter-mediated)",
         description=(
             "Submit a defund_ecash write: hand a serialized cashuB "
-            "token back across the custody boundary. The arbiter "
-            "swap-claims and melts it to its own Lightning node at "
-            "execution time. Subject to standing approvals / HITL "
+            "token back across the custody boundary. `defunded` means "
+            "that the arbiter has claimed it at the mint, `failed` that "
+            "it is still yours. Make it with `send`; one that you got "
+            "from somebody else, claim first with `receive`: the arbiter "
+            "takes plain coins only, and no more than 300 of them. "
+            "Subject to standing approvals / HITL "
             "and the action+result delays; no allowance check "
             "(defund only shrinks the float). eCash extension: "
             "refused uniformly unless the arbiter runs "
@@ -613,6 +632,7 @@ def _build_parser():
     ed.add_argument(
         "--token", required=True, help="serialized cashuB token to return"
     )
+    _add_handle_flag(ed)
     _add_endpoint_flags(ed)
     ed.set_defaults(func=_do_advanced_ecash_defund)
 

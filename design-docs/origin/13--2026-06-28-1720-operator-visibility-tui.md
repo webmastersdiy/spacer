@@ -173,6 +173,9 @@ It **complements, does not replace**:
   fixed-height block still reveals that *at least one* secret event occurred in that interval, though
   not how many. The strict mode (§2.1, a block after every petitioner row) removes even that at the
   cost of a continuously scrolling console; the tradeoff is the operator's to make per deployment.
+- **The AI's own words on the operator's screen.** Column 1 repeats what the petitioner sent, and a
+  terminal obeys what it is shown: an escape sequence in a request could clear the screen or paint a
+  false row into column 2. The console therefore shows everything but printable ASCII as an escape.
 - **No new AI surface.** Because the TUI is display-only, arbiter-local, and console-bound, it adds **no**
   channel the AI can read or write - it removes operator-side ambiguity without widening the attack
   surface.

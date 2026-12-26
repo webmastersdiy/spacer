@@ -26,15 +26,24 @@ question):
                                    #           (their destination is
                                    #           structurally the pinned mint;
                                    #           doc 07 §3)
-      max_amount_sats: 50000       # optional: inclusive upper bound (sats);
-                                   #           omit it on defund_ecash rules
+      max_amount_sats: 50000       # required: inclusive upper bound (sats),
+                                   #           or 'any' for no limit; omit
+                                   #           it on defund_ecash rules only
                                    #           (defund carries no gate-time
                                    #           amount, and an unknown amount
                                    #           fails any bounded rule)
       rationale: Daily coffee...   # optional: operator free-text
 
-Precedence: first matching rule wins (top-down file order). The
-operator keeps the file short by hand (GLOSSARY caveat: "long
+The first rule for the op and the destination decides, with its limit.
+What it does not allow, no rule further down can allow: so a narrow
+rule on top is a real limit, also with a broad one below it.
+
+A typo must never approve more than the operator meant. A rule that is
+skipped because of a typo could be the narrow one, so with anything in
+the file that does not make sense, nothing is approved at all, and the
+audit log says why.
+
+The operator keeps the file short by hand (GLOSSARY caveat: "long
 config means a small surface of real human oversight"), so a linear
 scan is fast and obvious.
 
@@ -45,6 +54,7 @@ import os
 from pathlib import Path
 
 import audit
+import registry
 
 
 # Path resolved on every call so tests can swap files without
@@ -52,8 +62,12 @@ import audit
 # the per-call read is negligible against the multi-hour Action
 # delay window the gateway is gating.
 DEFAULT_PATH = (
-    Path.home() / "spacer" / "arbiter" / "config" / "standing_approvals.yaml"
+    Path(__file__).resolve().parent.parent / "config" / "standing_approvals.yaml"
 )
+
+_RULE_KEYS = {"op", "destination", "max_amount_sats", "rationale"}
+_REGISTRY_OPS = {"manage_bitcoin", "manage_lightning"}
+_ECASH_OPS = {"fund_ecash", "defund_ecash"}
 
 
 def _config_path():
@@ -62,7 +76,8 @@ def _config_path():
 
 
 def matches(op, destination, amount_sats):
-    """Return True iff some rule in the config matches.
+    """Return True iff the first rule for this op and destination allows
+    the amount.
 
     `op` is the wire op string (e.g., "manage_bitcoin").
     `destination` is the resolved recipient token (post-registry),
@@ -78,44 +93,65 @@ def matches(op, destination, amount_sats):
     Missing or unreadable config = no rule matches = False. The
     safe default is to HITL.
     """
-    rules = _load_rules()
-    for rule in rules:
-        if _rule_matches(rule, op, destination, amount_sats):
-            audit.record(
-                "standing_approval_match",
-                {"op": op, "rationale": rule.get("rationale")},
-            )
-            return True
+    for rule in _load_rules():
+        if rule["op"] != op or rule["destination"] not in ("any", destination):
+            continue
+        limit = rule.get("max_amount_sats")
+        # An unknown amount fails any rule with a bound: better to HITL
+        # than to wave through a request whose magnitude the gateway
+        # could not check.
+        if limit is not None and (amount_sats is None or amount_sats > limit):
+            return False
+        audit.record(
+            "standing_approval_match",
+            {"op": op, "rationale": rule.get("rationale")},
+        )
+        return True
     return False
 
 
-def _rule_matches(rule, op, destination, amount_sats):
-    if rule.get("op") != op:
-        return False
-    rule_dest = rule.get("destination")
-    if rule_dest != "any" and rule_dest != destination:
-        return False
-    max_amt = rule.get("max_amount_sats")
-    if max_amt is not None:
-        # Unknown amount fails any rule with a bound: better to
-        # HITL than to wave through a request whose magnitude
-        # the gateway could not check.
-        if amount_sats is None or amount_sats > max_amt:
-            return False
-    return True
+def _checked(rule):
+    """Return the rule with its limit as an integer, or without one if
+    the operator wrote 'any'. Raises ValueError if there is anything in
+    it that the schema above does not know, or no limit: a limit that is
+    silently skipped would be no limit."""
+    if not isinstance(rule, dict):
+        raise ValueError(f"not a rule: {rule!r}")
+    unknown = set(rule) - _RULE_KEYS
+    if unknown:
+        raise ValueError(f"unknown key: {', '.join(sorted(unknown))}")
+    rule = dict(rule)
+    op, destination = rule.get("op"), rule.get("destination")
+    if op not in _REGISTRY_OPS | _ECASH_OPS:
+        raise ValueError(f"unknown op: {op}")
+    if destination != "any" and op in _REGISTRY_OPS:
+        rule["destination"] = registry.normalize_token(str(destination))
+        if not registry.validate_token_format(rule["destination"]):
+            raise ValueError(f"destination {destination} is neither a token nor 'any'")
+    elif destination not in ("any", "mint"):
+        raise ValueError(f"the destination of {op} is 'mint', not {destination}")
+    if rule.get("max_amount_sats") == "any":
+        del rule["max_amount_sats"]
+    elif op == "defund_ecash" and "max_amount_sats" in rule:
+        raise ValueError("a defund does not say its amount, so no limit fits; leave max_amount_sats out")
+    elif "max_amount_sats" in rule:
+        rule["max_amount_sats"] = int(rule["max_amount_sats"])
+    elif op != "defund_ecash":
+        raise ValueError("max_amount_sats is missing; write 'any' for no limit")
+    return rule
 
 
 def _load_rules():
     """Read the YAML file and return the list of rules. Any failure
-    (missing file, OSError, parse error, wrong shape) returns []
-    so the gateway HITL-parks every write. The error is audit-
-    logged for operator triage."""
+    (missing file, OSError, parse error, wrong shape, one bad rule)
+    returns [] so the gateway HITL-parks every write. The error is
+    audit-logged for operator triage."""
     path = _config_path()
     if not path.exists():
         return []
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as e:
+    except (OSError, ValueError) as e:
         audit.record(
             "standing_approvals_read_error", {"reason": str(e)}
         )
@@ -127,10 +163,10 @@ def _load_rules():
             "standing_approvals_parse_error", {"reason": str(e)}
         )
         return []
-    if not isinstance(doc, dict):
+    if not isinstance(doc, dict) or set(doc) - {"approvals"}:
         audit.record(
             "standing_approvals_parse_error",
-            {"reason": "top-level not a mapping"},
+            {"reason": "the only top-level key must be approvals"},
         )
         return []
     approvals = doc.get("approvals", [])
@@ -140,7 +176,17 @@ def _load_rules():
             {"reason": "approvals key not a list"},
         )
         return []
-    return [r for r in approvals if isinstance(r, dict)]
+    rules = []
+    for number, rule in enumerate(approvals, 1):
+        try:
+            rules.append(_checked(rule))
+        except (TypeError, ValueError) as e:
+            audit.record(
+                "standing_approvals_parse_error",
+                {"reason": f"rule {number}: {e}"[:200]},
+            )
+            return []
+    return rules
 
 
 # === Minimal YAML parser ============================================
@@ -150,9 +196,10 @@ def _load_rules():
 #   - block sequences: `  - key: value` items
 #   - sequence-item continuation: indented `  key: value` aligned
 #     under the first key of the previous list item
-#   - scalar values: unquoted; parsed as int if all-digits, else
-#     the empty-list literal `[]`, else a string (whitespace
-#     stripped at both ends)
+#   - scalar values: unquoted; the empty-list literal `[]`, else a
+#     string (whitespace stripped at both ends). A registry token
+#     can consist of digits only, so nothing is guessed to be a
+#     number here; _checked() converts the amount.
 #   - line comments: `#` to end of line (the schema does not use
 #     quoted strings so a blanket strip is safe)
 #
@@ -160,7 +207,8 @@ def _load_rules():
 # multi-document streams, quoted strings, multi-line scalars,
 # arbitrary nesting. The operator writes the config by hand; the
 # schema is small enough that the subset is sufficient and the
-# parser is auditable in one screen.
+# parser is auditable in one screen. A line that does not fit in
+# raises ValueError; skipping it could drop a limit.
 
 def _parse_yaml(text):
     lines = []
@@ -197,13 +245,15 @@ def _parse_mapping(lines, indent):
     while i < len(lines):
         line = lines[i]
         if _indent_of(line) != indent:
-            break
+            raise ValueError(f"unexpected indentation: {line!r}")
         stripped = line.strip()
         if ":" not in stripped:
             raise ValueError(f"expected 'key: value', got {line!r}")
         key, _, rest = stripped.partition(":")
         key = key.strip()
         rest = rest.strip()
+        if key in out:
+            raise ValueError(f"key given twice: {line!r}")
         if rest:
             out[key] = _parse_scalar(rest)
             i += 1
@@ -226,11 +276,9 @@ def _parse_list(lines, indent):
     i = 0
     while i < len(lines):
         line = lines[i]
-        if _indent_of(line) != indent:
-            break
         stripped = line.lstrip()
-        if not stripped.startswith("- "):
-            break
+        if _indent_of(line) != indent or not stripped.startswith("- "):
+            raise ValueError(f"expected '- key: value', got {line!r}")
         # Each item is a mapping; its first key starts on the same
         # line as the dash. Rewrite the leading "- " as spaces so
         # the item's keys all share one inner indent level.
@@ -246,12 +294,7 @@ def _parse_list(lines, indent):
 
 def _parse_scalar(s):
     s = s.strip()
-    if s == "[]":
-        return []
-    try:
-        return int(s)
-    except ValueError:
-        return s
+    return [] if s == "[]" else s
 
 
 # === Rendering ======================================================
@@ -320,21 +363,25 @@ if __name__ == "__main__":
     assert matches("manage_lightning", "WHATEV", 1000) is True
     assert matches("manage_lightning", "WHATEV", 1001) is False
 
-    # No max_amount_sats = any amount passes.
-    rules = [{"op": "manage_bitcoin", "destination": "ABCDE4", "rationale": "no bound"}]
+    # No limit, on purpose. A defund never has one.
+    rules = [
+        {"op": "manage_bitcoin", "destination": "ABCDE4", "max_amount_sats": "any"},
+        {"op": "defund_ecash", "destination": "mint"},
+    ]
     tmp.write_text(render_yaml(rules))
     assert matches("manage_bitcoin", "ABCDE4", 10**12) is True, "unbounded rule matches any amount"
     assert matches("manage_bitcoin", "ABCDE4", None) is True, "unbounded rule matches unknown amount"
+    assert matches("defund_ecash", "mint", None) is True
 
-    # First match wins: put a narrow rule above a broad one; broad
-    # one shouldn't be consulted when narrow matches.
+    # A narrow rule on top is a limit that the broad one below it does
+    # not undo, also when the operator writes the token in lower case.
     rules = [
-        {"op": "manage_bitcoin", "destination": "ABCDE4", "max_amount_sats": 100, "rationale": "narrow"},
+        {"op": "manage_bitcoin", "destination": "abcde4", "max_amount_sats": 100, "rationale": "narrow"},
         {"op": "manage_bitcoin", "destination": "any", "max_amount_sats": 10**9, "rationale": "broad"},
     ]
     tmp.write_text(render_yaml(rules))
     assert matches("manage_bitcoin", "ABCDE4", 50) is True   # narrow rule
-    assert matches("manage_bitcoin", "ABCDE4", 500) is True  # falls through to broad
+    assert matches("manage_bitcoin", "ABCDE4", 500) is False  # not the broad one's turn
     assert matches("manage_bitcoin", "OTHER1", 500) is True  # broad rule
 
     # Parse-error / wrong-shape inputs return [] without crashing.
@@ -344,6 +391,37 @@ if __name__ == "__main__":
 
     tmp.write_text("approvals: 42\n")  # wrong shape: not a list
     assert matches("manage_bitcoin", "ABCDE4", 1) is False
+
+    # A typo in any rule, and nothing is approved: it could be the rule
+    # that was meant to hold the others back.
+    good = "  - op: manage_bitcoin\n    destination: 123452\n    max_amount_sats: 50\n"
+    tmp.write_text("approvals:\n" + good)
+    assert matches("manage_bitcoin", "123452", 50) is True
+    for typo in (
+        "  - op: manage_bitcoin\n    destination: ABCDE4\n    max_amount_sats: 50,000\n",
+        "  - op: manage_bitcoin\n    destination: ABCDE4\n    max_amount_sat: 50\n",
+        "  - op: manage_bitcoin\n    destination: ABCDE4\n    max_amount_sats:\n",
+        "  - op: manage_bitcoin\n    destination: ABCDE4\n",
+        "  - op: manage_bitcoin\n    destination: ABCDE5\n    max_amount_sats: 50\n",
+        "  - op: manage_bitcoin\n    max_amount_sats: 50\n",
+        "  - op: manage_bitcoins\n    destination: any\n    max_amount_sats: 50\n",
+        "  - op: fund_ecash\n    destination: ABCDE4\n    max_amount_sats: 50\n",
+        "  - op: defund_ecash\n    destination: mint\n    max_amount_sats: 50\n",
+    ):
+        tmp.write_text("approvals:\n" + typo + good)
+        assert matches("manage_bitcoin", "123452", 1) is False, typo
+    for typo in (
+        "   rationale: one space less\n",
+        "     rationale: one space more\n",
+        "    op: manage_bitcoin\n",
+        "max_amount_sats: 50\n    op: fund_ecash\n",
+    ):
+        tmp.write_text("approvals:\n" + good + typo)
+        assert matches("manage_bitcoin", "123452", 1) is False, typo
+    tmp.write_bytes(b"approvals:\n" + good.encode() + b"    rationale: caf\xe9\n")
+    assert matches("manage_bitcoin", "123452", 1) is False
+    # The audit log says which rule it was.
+    assert tmp_audit.read_text().count('"reason":"rule 1: ') == 9
 
     print(f"OK: standing-approvals matcher round-trips at {tmp}")
     sys.exit(0)

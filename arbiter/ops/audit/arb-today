@@ -33,7 +33,9 @@ printf "Today (%s):\n" "$today"
 # rest is parsed below.
 tmp="$(mktemp -t arb-today.XXXXXX)"
 trap 'rm -f "$tmp"' EXIT
-git log --since="$since" --reverse --pretty=tformat:'%H %cI' > "$tmp" || true
+# Not --since: that stops at the first older commit, and one made while the
+# clock was behind would hide the others of today.
+git log --since-as-filter="$since" --reverse --pretty=tformat:'%H %cI' > "$tmp"
 
 if [ ! -s "$tmp" ]; then
     printf "  (no changes today)\n"
@@ -52,6 +54,7 @@ while read -r hash ts; do
     cfg="$(printf '%s\n' "$files" | grep '^config/' || true)"
     src="$(printf '%s\n' "$files" | grep '^src/' || true)"
     bin_="$(printf '%s\n' "$files" | grep '^bin/' || true)"
+    other="$(printf '%s\n' "$files" | grep -Ev '^(config|src|bin)/' || true)"
 
     if [ -n "$cfg" ]; then
         # Single config file with line delta if straightforward; otherwise list paths.
@@ -86,6 +89,11 @@ while read -r hash ts; do
     if [ -n "$bin_" ]; then
         paths="$(printf '%s\n' "$bin_" | paste -sd ',' - | sed 's/,/, /g')"
         printf "  %s  binary update  %s\n" "$hhmm" "$paths"
+    fi
+
+    if [ -n "$other" ]; then
+        paths="$(printf '%s\n' "$other" | paste -sd ',' - | sed 's/,/, /g')"
+        printf "  %s  other          %s\n" "$hhmm" "$paths"
     fi
 done < "$tmp"
 

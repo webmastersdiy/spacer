@@ -1,0 +1,13 @@
+# Runs spacer-arbiter-snapshot.service every minute (doc 06 §4: slower
+# risks a power cut between a save and its snapshot, faster tells us
+# nothing new). Without AccuracySec systemd may be up to a minute late.
+
+[Unit]
+Description=Spacer arbiter continuous git snapshot, every minute
+
+[Timer]
+OnCalendar=*:*:00
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

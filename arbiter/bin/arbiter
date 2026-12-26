@@ -1,8 +1,7 @@
 #!/bin/sh
-# arbiter launcher: locate src/arbiter.py relative to this wrapper and
-# run it under python3. Resolving via dirname keeps the wrapper
-# location-independent (works whether bin/ is symlinked onto PATH or
-# called directly). Mirrors petitioner/bin/petcli.
+# Start the arbiter. Ctrl-C or SIGTERM stops it in order.
+# Reads the settings in ../config/arbiter.env, if there are any.
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
+. "$here/../ops/settings.sh"
 exec python3 "$here/../src/arbiter.py" "$@"

@@ -31,7 +31,7 @@ printf "Config edits (most recent first):\n"
 # this path.
 tmp="$(mktemp -t arb-config.XXXXXX)"
 trap 'rm -f "$tmp"' EXIT
-git log -n "$limit" --pretty=tformat:'%H %cI' -- config/ > "$tmp" || true
+git log -n "$limit" --pretty=tformat:'%H %cI' -- config/ > "$tmp"
 
 if [ ! -s "$tmp" ]; then
     printf "  (no config edits in history)\n"

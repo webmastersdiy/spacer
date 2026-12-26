@@ -165,8 +165,8 @@ priority, and bundling it with AI-facing obscures both.
 ## Testbed
 
 The concrete pieces we run against to produce real txids, balances,
-and timing data. Everything here is throwaway and Mutinynet-only;
-nothing in spacer touches mainnet.
+and timing data. Everything here is throwaway and Mutinynet-only. (An
+arbiter can run on mainnet too, by an explicit setting; doc 05 §4.7.)
 
 ### Mutinynet
 
@@ -212,9 +212,9 @@ esplora indexed on top of our pruned bitcoind, point all polling at
 
 ### Node A
 
-The single Voltage-hosted LND node (`first-test.u.voltageapp.io`)
-that drives the LND test flow. Its pubkey is
-`029ec3af8da98bb3f5825b74bf0e5b0c4cb401a602cca7afd25fc84a4279f62617`.
+The single Voltage-hosted LND node that drives the LND test flow. Its
+host name and pubkey are the operator's private details, so they are not
+in this repository.
 Identified by name in design docs to disambiguate from the faucet's
 LN node ("counterparty") and from any future second node.
 
@@ -416,8 +416,8 @@ The [Cashu](#chaumian-ecash-cashu) operation that redeems eCash
 proofs back to Lightning sats - the reverse of [Mint](#mint). The
 wallet presents its proofs to the mint; the mint burns them and pays
 out a [bolt11](#bolt11-encodes-destination) Lightning invoice. In
-spacer, melt is the execution leg of `defund_ecash` (eCash float ->
-the operator's own LND node). It is the **only** op whose bolt11
+spacer, melts bring home what `defund_ecash` has claimed, some time
+after the claim (doc 07 §3). A melt is the **only** op whose bolt11
 names our LND node to the mint (design doc 07 §5.1) - the metadata
 leak and the one targeted-censorship vector (the proofs themselves
 are unlinkable by blinding, so the mint cannot censor a holder
@@ -500,7 +500,8 @@ ladder is operator config (`arbiter/config/denominations.yaml`,
 overridable by `SPACER_DENOMINATIONS`); unlike the [eCash
 allowance](#ecash-allowance), a **missing** config fails safe to the
 built-in ladder ("privacy on with sane defaults"), because quantization
-is a privacy *enabler*, not a spend cap. Landed at
+is a privacy *enabler*, not a spend cap. A config with a typo allows
+nothing (doc 12 §4.1). Landed at
 `arbiter/src/denominations.py` and enforced in `arbiter/src/gateway.py`;
 design authority is doc 12 §4.1. Caveat: `manage_lightning` executes the
 operator's registered invoice amount, so full effect there also requires
@@ -516,9 +517,9 @@ magnitude** of the wallet. Instead of letting a balance grow from
 is now an order of magnitude larger than it used to be), the privacy
 gateway projects the real total into a fixed presentation window,
 nominally `0 - 100,000` sats. Every petitioner read of balance or
-channel capacity is rescaled before egress; the AI sees a number in
-that window regardless of whether the wallet holds 50k, 5M, or 500M
-sats.
+channel capacity is rescaled before egress, each with a scale of its
+own (doc 15 §5); the AI sees a number in that window regardless of
+whether the wallet holds 50k, 5M, or 500M sats.
 
 The mechanism has three pieces:
 
@@ -631,11 +632,11 @@ derivation above are the **target design** of the recast;
 `arbiter/src/registry.py` still stores plain destination addresses.
 The code recast is the tracked follow-up **sp-pj3** (the sequel to
 sp-3mm, which closed the op-naming half of the reframe). The
-no-mainnet add-time check moves with it: with no address to inspect
-at add time, the gate becomes refusing mainnet-prefixed extended
-keys at registration (`xpub`/`zpub`; testnet/signet serialize as
-`tpub`/`vpub`), plus an HRP re-check of each derived address at
-derive time - in sp-pj3's scope, so the gate cannot silently fall
+add-time network check moves with it: with no address to inspect
+at add time, the gate becomes refusing extended keys of another
+network than `SPACER_NETWORK` at registration (mainnet serializes as
+`xpub`/`zpub`, testnet/signet as `tpub`/`vpub`), plus an HRP re-check
+of each derived address at derive time - in sp-pj3's scope, so the gate cannot silently fall
 out of the descriptor design.
 
 **Token format.** 5 random Crockford-base32 characters plus 1
@@ -658,35 +659,25 @@ The audit log differentiates the cause for operator triage. *Which*
 actions to a resolved endpoint flow through without a HITL pause is a
 separate gate - see [standing approvals](#standing-approvals).
 
-**Probing infeasibility.** An AI cannot map the destination
-universe by submitting candidate tokens in a tight loop. Four
-mechanisms compose to make the probing strategy prohibitively
-expensive in any realistic threat model:
-
-- [Action delay](#action-delay) imposes a ~12h floor on every
-  state-changing call. 100 probes is ~50 days.
-- [HITL approval](#human-in-the-loop-hitl-approval) fires on every
-  inbound call that is not a recognized op, so the operator sees
-  unusual submission patterns on the directly-attached console.
-- [One-time-use](#recipient-address-registry) enforcement means a
-  token that *does* resolve is consumed on first use; the
-  petitioner cannot re-test a successful hit to confirm it.
-- The [audit log](#audit-log) records every attempt for non-AI
-  human review, and [latency normalization](#latency-normalization)
-  collapses the per-response timing channel that would otherwise
-  let a probe distinguish "registry miss" from "registry hit but
-  pending consume" by response time.
+**Guessing tokens** is slow, not impossible. The delays hold the
+answers back, but guesses can be sent in parallel, one per
+[latency](#latency-normalization) step. At 0.25 s a day of that covers
+1 % of the 33.5 million tokens, so an unused destination is found with a
+chance of about 1 % a day. That is accepted because of what a hit is
+worth: one payment to one of the operator's own endpoints, and only
+where a [standing approval](#standing-approvals) says `any`. Where it
+names the token, a guessed one ends like an unknown one. Every guess is
+in the [audit log](#audit-log).
 
 **Refusal behavior.** Every refusal path collapses to one bit on
 the petitioner side: ok (the call proceeds) or refused. That bit is
 not delivered at submit: a refused state-changing call returns the
 SAME `received` + handle acknowledgment a gate-passed write returns,
 and the refusal is deferred through the result registry (see [Result
-delay](#result-delay)) on a 1-hour ± 30-minute randomized delay, so
-the petitioner cannot correlate submission time with response time and
-cannot tell at submit whether the call passed or was refused. (Test
-mode collapses this delay; see the test-mode timing rules in the
-architecture overview's exit criteria.) Wired in
+delay](#result-delay)) for as long as the outcome of a payment, so
+the petitioner cannot correlate submission time with response time, and
+cannot tell, at submit or later, whether a gate refused the call or the
+node could not pay. Wired in
 `arbiter/src/gateway.py` (`_defer_rejection_and_ack`): every write-op
 gate miss - denomination, registry, standing approval, the eCash
 allowance cap, the extension/mode gate, and the unknown-op HITL park -
@@ -707,8 +698,9 @@ approval. A standing approval is a rule the operator has written
 down ahead of time that lets a specific (op, destination,
 amount-band) tuple dispatch without pausing. The privacy gateway
 checks the resolved call against the standing approvals after the
-registry resolves the destination; first match wins and dispatch
-proceeds; no match parks in HITL.
+registry resolves the destination. The first rule for the op and the
+destination decides, with its limit: a broader rule further down cannot
+allow what a narrow one above it does not. No match parks in HITL.
 
 **Default-pause is the design.** The standing approvals file ships
 empty. Two reasons:
@@ -729,14 +721,15 @@ KVM and same edit workflow as the recipient address registry, per
 §2.1's minimal-and-manual discipline). The arbiter does not learn
 what to approve from the AI's behavior; the operator decides what
 gets exempted, writes it down, and the change is captured by the
-[arb-auditability](../design-docs/origin/06--2026-05-24-0623-arb-auditability.md)
+[arb-auditability](design-docs/origin/06--2026-05-24-0623-arb-auditability.md)
 snapshot.
 
-**Entry shape (sketch).** Each rule names an op, a destination
-token (or "any" for broader rules the operator chose to write),
-optional amount band ("up to N sats", "exactly N sats"), and a
-free-text rationale the operator wrote for their own future self.
-Schema details land with the implementation.
+**Entry shape.** Each rule names an op, a destination token (or "any"
+for broader rules the operator chose to write), an amount limit, and a
+free-text rationale the operator wrote for their own future self. The
+limit is mandatory: a rule without one approves nothing, because a
+forgotten line must not mean "any amount". Neither does a file with a
+typo approve anything.
 
 **Scope.** Standing approvals apply to state-changing ops
 (`manage_bitcoin`, `manage_lightning`). Read-only ops (`query_balance`,
@@ -782,6 +775,11 @@ knowledge of the AI's behavior by reviewing each call in person,
 then ratifies trusted patterns as standing approvals. The pause is
 both a safety mechanism and a pedagogy mechanism.
 
+*Doc-vs-code gap:* a call that parks is shown on the console, but
+there is no command to approve it yet, so it ends as `failed` (doc 05
+§11). Until then a standing approval is the only way to let a call
+through.
+
 Caveat: a human who clicks "approve" on every prompt provides no
 defense; the surface must be scoped tightly enough that approvals
 are rare and meaningful, and the standing-approvals config short
@@ -825,9 +823,9 @@ custody, so its storage hygiene matters.
 The hard cap on the AI's [eCash](#chaumian-ecash-cashu) float - the
 bound that replaces per-action control for AI-held bearer value.
 `ecash_allowance_sats` (arbiter config, console-edited like the
-registry and standing approvals) caps **outstanding float**:
-total funded minus total successfully defunded, maintained entirely
-from gateway-visible events. `fund_ecash` refuses past the cap
+registry and standing approvals) caps **outstanding float**: what
+has left our node for the mint, fees included, minus what the mint
+has paid back to it. `fund_ecash` refuses past the cap
 (audit `decision_refuse_allowance`, uniform refusal on the wire),
 and the check precedes [standing
 approvals](#standing-approvals): a [HITL](#human-in-the-loop-hitl-approval)
@@ -969,8 +967,9 @@ is governed by their own protocols rather than by RPC-layer jitter.
 UX implication: the petitioner (and the AI it serves) need an
 estimate of total elapsed time (action delay + result delay) so the
 AI can reason about the decision tree - still within window -> wait;
-past the upper bound and no result -> assume lost, decide whether to
-re-initiate; result arrived -> success / failure. The petitioner
+past the upper bound and no result -> keep polling now and then and ask
+the operator, because sending the same payment again could pay twice;
+result arrived -> success / failure. The petitioner
 computes this estimate locally from its own view of similar global
 activity; no estimate information comes from the arbiter, and the
 arbiter offers no guarantee on the bound. See [Architecture overview, §5.2](design-docs/origin/05--2026-05-05-0948-architecture-overview.md#52-estimate-display).
@@ -1093,10 +1092,9 @@ Spacer closes this leak at two layers:
   The petitioner sees an acknowledgment immediately, then a single
   result event after the delay.
 
-If bitcoind / LND are down or a request legitimately cannot
-complete within the delay window, the petitioner receives a
-generic "failed temporary (try again)" after the delay elapses.
-This deliberately exposes that *something* in the arbiter is not
+If bitcoind / LND are down, an action waits for them, for up to an
+hour, and then ends as `failed` without a reason. A late or failed
+result deliberately exposes that *something* in the arbiter is not
 operational, but does not reveal which component or why. Documented
 tradeoff: the operator should ensure the arbiter is healthy before
 engaging the petitioner; intermittent unavailability is observable
@@ -1288,6 +1286,8 @@ See also: [Architecture overview, §9](design-docs/origin/05--2026-05-05-0948-ar
   production `NotImplementedError`-gated). No body changes - the
   entries described the build accurately; doc 07 §11 is the full
   reconcile.
+- 2026-12-25: Reconciled with the arbiter as it is before the first
+  tests on a Raspberry Pi with real bitcoin. Reasons: doc 05 §11.
 
 ## See also
 

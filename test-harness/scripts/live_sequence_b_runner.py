@@ -252,6 +252,7 @@ def _finish(watch, start, channel_point):
         watch, ["advanced", "ecash", "defund", "--token", t2], "defund_ecash")
     if res5.get("status") != "defunded":
         raise R.StepError(f"B5 defund unexpected: {res5}")
+    watch.wait_for(R.ev("ecash_ledger_defund"), 60, "the sats to come back")
     # Melt the arbiter's B3 mint-quote residue back to LN.
     arb_res = R.arb_wallet_balance()
     swept = 0
@@ -274,7 +275,7 @@ def _finish(watch, start, channel_point):
     R.log(f"B DONE ({round(time.time() - t0, 1)}s). value journey:")
     R.log(f"  on-chain {wb0} -> {wb1}")
     R.log(f"  ln_local {cb0} -> {cb1}   ({B3_LN}+{B4_ECASH} moved on LN)")
-    R.log(f"  eCash recovered (AI defunded, arbiter swept {swept}); float outstanding now 0")
+    R.log(f"  eCash recovered (AI defunded, arbiter swept {swept})")
     R.log(f"  conservation: total {total0} -> {total1} (loss {total0 - total1} sat = fees + melt reserves)")
     R.log(f"  channel LEFT OPEN: {channel_point} - the funds now live on LN")
     (B_DIR / "summary.txt").write_text(

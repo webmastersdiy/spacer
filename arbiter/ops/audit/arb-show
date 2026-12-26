@@ -4,7 +4,9 @@
 #
 # Accepts the same date forms as arb-since; resolves to the snapshot
 # commit at or before <when> and prints the diff that landed at that
-# commit in a friendly form.
+# commit in a friendly form. An update makes up to three commits, one for
+# the code and one for config/ among them. So all commits of that minute
+# are shown.
 #
 # Usage:
 #   arb-show '2026-05-24 14:32'
@@ -37,41 +39,52 @@ EOF
 fi
 when="$1"
 
+# git fills in what is missing with the current time. Here a minute, the
+# way the other scripts print it, means up to its last second, and a day
+# means up to its end.
+case "$when" in
+    *:[0-9][0-9]:[0-9][0-9]) ;;
+    *[0-9]:[0-9][0-9]) when="$when:59" ;;
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) when="$when 23:59:59" ;;
+esac
+
 # Resolve to the most recent commit at or before <when>. -n 1 returns
 # at most one. If nothing matches (no commits in window), fall back
 # to the oldest commit and warn.
-hash="$(git log -n 1 --before="$when" --pretty=format:'%H' || true)"
+hash="$(git log -n 1 --before="$when" --pretty=format:'%H')"
 if [ -z "$hash" ]; then
     printf "No snapshot at or before '%s'. The oldest commit is:\n" "$when"
-    git log --reverse -n 1 --pretty=format:'  %cI  %H' || true
-    printf "\n"
+    git log --reverse --pretty=tformat:'  %cI  %H' | head -n 1
     exit 1
 fi
 
-ts="$(git show --no-patch --format='%cI' "$hash")"
-date_human="$(echo "$ts" | cut -c1-16 | tr 'T' ' ')"
-files="$(git show --name-only --format= "$hash" | sed '/^$/d')"
-nfiles="$([ -z "$files" ] && echo 0 || printf '%s\n' "$files" | wc -l | tr -d ' ')"
+minute="$(git show --no-patch --format='%cI' "$hash" | cut -c1-16)"
 
-printf "Snapshot at %s (UTC):\n" "$date_human"
+for hash in $(git log -n 9 --reverse --pretty=tformat:'%cI %H' "$hash" | sed -n "s/^$minute[^ ]* //p"); do
+    files="$(git show --name-only --format= "$hash" | sed '/^$/d')"
+    nfiles="$([ -z "$files" ] && echo 0 || printf '%s\n' "$files" | wc -l | tr -d ' ')"
 
-if [ "$nfiles" -eq 0 ]; then
-    printf "  (empty commit - no file changes)\n"
-    exit 0
-fi
+    printf "Snapshot at %s:\n" "$(echo "$minute" | tr 'T' ' ')"
 
-if [ "$nfiles" -eq 1 ]; then
-    printf "  File:    %s\n" "$files"
-else
-    printf "  Files:   %d changed\n" "$nfiles"
-    printf '%s\n' "$files" | sed 's/^/             /'
-fi
+    if [ "$nfiles" -eq 0 ]; then
+        printf "  (empty commit - no file changes)\n"
+        continue
+    fi
 
-stat="$(git show --shortstat --format= "$hash" \
-    | awk -F'[,()]' '{for(i=1;i<=NF;i++){gsub(/^ +| +$/,"",$i); if($i ~ /insertion/||$i ~ /deletion/){printf "%s%s", (out?", ":""), $i; out=1}}}' \
-    | sed -e 's/ insertions*(+)/ lines added/' -e 's/ deletions*(-)/ lines removed/')"
-[ -n "$stat" ] && printf "  Change:  %s\n" "$stat"
+    if [ "$nfiles" -eq 1 ]; then
+        printf "  File:    %s\n" "$files"
+    else
+        printf "  Files:   %d changed\n" "$nfiles"
+        printf '%s\n' "$files" | sed 's/^/             /'
+    fi
 
-# The actual diff, unified, with context. Operator reads it directly.
-printf "\n"
-git show --format= --color=never "$hash"
+    stat="$(git show --shortstat --format= "$hash" \
+        | awk -F'[,()]' '{for(i=1;i<=NF;i++){gsub(/^ +| +$/,"",$i); if($i ~ /insertion/||$i ~ /deletion/){printf "%s%s", (out?", ":""), $i; out=1}}}' \
+        | sed -e 's/ insertions*(+)/ lines added/' -e 's/ deletions*(-)/ lines removed/')"
+    [ -z "$stat" ] || printf "  Change:  %s\n" "$stat"
+
+    # The actual diff, unified, with context. Operator reads it directly.
+    printf "\n"
+    git show --format= --color=never "$hash"
+    printf "\n"
+done

@@ -1,9 +1,7 @@
 #!/bin/sh
-# recipient-address-registry console launcher: locate src/registry_cli.py
-# relative to this wrapper and run it under python3. The documented
-# operator flow (config/README.md, destinations.yaml header) invokes
-# `arbiter/bin/registry add <real-address>` at the directly-attached
-# console. Mirrors bin/arbiter.
+# The recipient address registry: registry add <address>, registry list.
+# Reads the settings in ../config/arbiter.env, if there are any.
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
+. "$here/../ops/settings.sh"
 exec python3 "$here/../src/registry_cli.py" "$@"

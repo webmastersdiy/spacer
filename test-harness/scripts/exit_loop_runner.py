@@ -25,11 +25,7 @@ For every variant declared in VARIANTS:
 
 Validations that pass are populated under exit-loop/; validations
 that fail leave failure artifacts on disk and the runner exits
-non-zero so the §10 iterative cycle can pick them up. Variants whose
-underlying code paths are not yet wired (e.g., happy-path send via
-the still-unwritten timing-layer executor) are absent from the
-manifest; their artifact directories therefore stay empty per §10's
-"an empty one signals not-yet-validated" convention.
+non-zero so the §10 iterative cycle can pick them up.
 
 The runner uses an in-thread arbiter rather than a subprocess for
 deterministic teardown and direct access to the arbiter-internal
@@ -38,11 +34,11 @@ acceptable because the runner lives next to the arbiter source in
 this repo and rebuilds in lockstep with it.
 
 Stdlib only. No bitcoind / LND / mint infrastructure is exercised
-for state-changing ops in the default suite (writes stop at the
-timing-layer acknowledgment; the runner never drains the queue -
-the executor's real round-trips run under --live), so
-infra-events.log records that fact rather than capturing real RPC
-traffic. The read ops are
+for state-changing ops: writes stop at the timing-layer
+acknowledgment, and the runner never drains the queue. What becomes
+of them is tested in executor.py's self-test and, with a real arbiter
+process, in fault_loop.py. infra-events.log records that fact rather
+than capturing real RPC traffic. The read ops are
 snapshot-served (doc 15): the gateway never reads a backend per
 request, so read variants stage their snapshot via the
 refresh_snapshots precondition, whose refresh sweep
@@ -51,14 +47,12 @@ refresh_snapshots precondition, whose refresh sweep
 The local petcli eCash wallet commands exercise a fake cashu CLI
 (petitioner-side, $PETCLI_CASHU_BIN) - the arbiter-side cashu
 wrapper is never reached because eCash writes stop at the gateway
-gates or the not_implemented dispatch stub. All three fakes are
-installed below.
+gates or at the acknowledgment. All three fakes are installed below.
 
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §10.
 """
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -139,7 +133,7 @@ os.environ["SPACER_SCALE_MODE"] = "test"
 
 # Test-deployment estimate regime on the petitioner side (§10): the
 # petcli's estimate.py honors this when stamping the local upper-bound
-# estimate on submit responses, so submit-* variants see the 30s bound
+# estimate on submit responses, so submit-* variants see the 120s bound
 # rather than the 24h production-placeholder default.
 os.environ["PETCLI_TEST_TIMING"] = "1"
 
@@ -244,13 +238,13 @@ case "$1" in
         ;;
     esac
     ;;
-  channelbalance)
+  listchannels)
     case "$scenario" in
       no-channels)
-        printf '{"local_balance":{"sat":"0","msat":"0"},"remote_balance":{"sat":"0","msat":"0"}}'
+        printf '{"channels":[]}'
         ;;
       *)
-        printf '{"local_balance":{"sat":"50000","msat":"50000000"},"remote_balance":{"sat":"30000","msat":"30000000"}}'
+        printf '{"channels":[{"capacity":"50000"},{"capacity":"30000"}]}'
         ;;
     esac
     ;;
@@ -268,8 +262,6 @@ os.environ["LNCLI_BIN"] = str(_LNCLI_FAKE)
 os.environ["LNCLI_TLSCERT"] = str(_LNCLI_FAKE_DIR / "tls.cert")
 os.environ["LNCLI_MACAROON"] = str(_LNCLI_FAKE_DIR / "admin.macaroon")
 os.environ["LNCLI_RPCSERVER"] = "fake:10009"
-os.environ["LNCLI_NETWORK"] = "signet"
-os.environ["LNCLI_TIMEOUT_S"] = "5.0"
 
 
 # === Fake bitcoin-cli for the onchain-mode query variants ===========
@@ -336,7 +328,6 @@ _BITCOIN_FAKE.chmod(
 )
 os.environ["BITCOIN_CLI_BIN"] = str(_BITCOIN_FAKE)
 os.environ["BITCOIN_DATADIR"] = str(_BITCOIN_FAKE_DIR)
-os.environ["BITCOIN_CLI_TIMEOUT_S"] = "5.0"
 
 
 # === Fake cashu for the local petcli eCash wallet variants ===========
@@ -349,10 +340,10 @@ os.environ["BITCOIN_CLI_TIMEOUT_S"] = "5.0"
 # mirroring the fake bitcoin-cli / fake lncli pattern with scenario
 # selection via $CASHU_SCENARIO. The ARBITER-side cashu wrapper
 # (arbiter/src/ecash.py) deliberately gets no fake here: no manifest
-# variant can reach it (eCash writes stop at the gateway gates or the
-# not_implemented dispatch stub), and leaving CASHU_BIN/CASHU_MINT_URL
-# unset means any unexpected arbiter-side mint call would error loudly
-# instead of being quietly absorbed by a fake.
+# variant can reach it (eCash writes stop at the gateway gates or at the
+# acknowledgment), and leaving CASHU_BIN/CASHU_MINT_URL unset means any
+# unexpected arbiter-side mint call would error loudly instead of being
+# quietly absorbed by a fake.
 _CASHU_FAKE_DIR = Path(tempfile.mkdtemp(prefix="exit-loop-cashu-"))
 _CASHU_FAKE = _CASHU_FAKE_DIR / "cashu"
 _CASHU_FAKE.write_text(
@@ -362,6 +353,7 @@ _CASHU_FAKE.write_text(
 # "funded"). Values are deterministic so result.json artifacts are
 # byte-stable across runs.
 scenario="${CASHU_SCENARIO:-funded}"
+[ "$1" = --yes ] && shift
 case "$1" in
   balance)
     case "$scenario" in
@@ -442,15 +434,15 @@ def _apply_precondition(precondition):
       ("anchor_floor", handle, seconds_ago)
         Inserts a result_poll_floor row with last_poll_at = now -
         seconds_ago. A subsequent poll on the handle within the
-        10-min floor window returns "not_yet" without consulting the
+        floor window returns "not_yet" without consulting the
         results table, exercising the §4.8 throttle path without
         having to run a prior consuming poll.
-      ("consume", handle)
-        Marks a deposited result already-consumed. Exercises the
-        idempotent-retrieval path without a prior poll.
-      ("seed_scale_state", active_tier, active_scale, target_tier,
-                           target_scale, due_at_delta_s)
-        Direct write of the singleton scale_state row via
+      ("consume", handle, seconds_ago)
+        Marks a deposited result as retrieved seconds_ago. Exercises
+        the repeated-retrieval paths without a prior poll.
+      ("seed_scale_state", read_op, active_tier, active_scale,
+                           target_tier, target_scale, due_at_delta_s)
+        Direct write of one read op's cloak state via
         scale.seed_for_test(). due_at_delta_s is interpreted relative
         to now (positive = future, negative = past, None = no pending
         transition); the runner converts it to an absolute epoch
@@ -518,21 +510,21 @@ def _apply_precondition(precondition):
                 (handle, anchor),
             )
     elif op == "consume":
-        _, handle = precondition
+        _, handle, seconds_ago = precondition
         with state.connect() as conn:
             conn.execute(
                 "UPDATE results SET consumed = 1, consumed_at = ? WHERE handle = ?",
-                (time.time(), handle),
+                (time.time() - seconds_ago, handle),
             )
     elif op == "seed_scale_state":
-        (_, active_tier, active_scale, target_tier, target_scale,
+        (_, read_op, active_tier, active_scale, target_tier, target_scale,
          due_at_delta_s) = precondition
         due_at = (
             None if due_at_delta_s is None
             else time.time() + float(due_at_delta_s)
         )
         scale.seed_for_test(
-            active_tier, active_scale, target_tier, target_scale, due_at,
+            read_op, active_tier, active_scale, target_tier, target_scale, due_at,
         )
     elif op == "seed_registry":
         _, token, real, fmt = precondition
@@ -639,8 +631,7 @@ def _apply_precondition(precondition):
 # - ecash (SPACER_MODE=ecash): the full ladder. The Lightning surface
 #   stays on (the ladder regression variants assert it) and the eCash
 #   writes run their gate pipeline: allowance cap (fund only,
-#   doc 07 §8) -> standing approvals -> the not_implemented dispatch
-#   stub pending the timing-layer executor.
+#   doc 07 §8) -> standing approvals -> the acknowledgment.
 # - local petcli eCash wallet commands (no arbiter): petcli shells to
 #   the fake cashu ($PETCLI_CASHU_BIN) and wraps its output in the
 #   _petcli_local envelope.
@@ -657,11 +648,8 @@ def _apply_precondition(precondition):
 # The other registry-rejection subcases (expired / used / bad checksum
 # / anomalous) become reachable with their own seed preconditions; their
 # artifact directories stay absent per §10's "an empty one signals
-# not-yet-validated". The happy-path sends (including fund/defund) now
-# run the real executor: in the fake-backed suite the four allowed-by-
-# standing-approval variants assert the timing-layer acknowledgment
-# (_is_received_ack), and the live executor round-trips run under --live
-# (see run_live_roundtrips).
+# not-yet-validated". The happy-path sends (including fund/defund)
+# assert the timing-layer acknowledgment (_is_received_ack).
 
 
 def _is_received_ack(r):
@@ -687,7 +675,7 @@ def _is_received_ack(r):
         and r.get("status") == "received"
         and isinstance(r.get("handle"), str)
         and bool(r.get("handle"))
-        and r.get("_petcli_estimate_window_s") == 30.0
+        and r.get("_petcli_estimate_window_s") == 120.0
     )
 
 
@@ -700,12 +688,12 @@ VARIANTS = [
         "preconditions": [],
         "expected": lambda r: (
             r.get("method") == "placeholder_upper_bound"
-            and r.get("estimate_window_seconds") == 30.0
+            and r.get("estimate_window_seconds") == 120.0
             and "note" in r
         ),
         "description": (
             "petcli estimate window in test-deployment regime "
-            "(PETCLI_TEST_TIMING=1). Returns the 30s upper bound for "
+            "(PETCLI_TEST_TIMING=1). Returns the 120s upper bound for "
             "action+result delay. Local-only per §5.2 - never touches "
             "the arbiter."
         ),
@@ -768,15 +756,15 @@ VARIANTS = [
         "uses_arbiter": True,
         "preconditions": [
             ("deposit", "h_throttle", {"x": 1}, "result"),
-            # Anchor the floor 60s ago: well inside §4.8's 10-min
-            # window, so the next poll throttles without consulting
+            # Anchor the floor just now: inside the window (10 s in
+            # test mode), so the next poll throttles without consulting
             # the results table.
-            ("anchor_floor", "h_throttle", 60),
+            ("anchor_floor", "h_throttle", 0),
         ],
         "expected": lambda r: r == {"status": "not_yet"},
         "description": (
-            "Poll throttled by the §4.8 10-minute floor. The result "
-            "is present but the floor anchors only 60s ago; the "
+            "Poll throttled by the §4.8 poll floor. The result "
+            "is present but the last poll was a moment ago; the "
             "gateway returns 'not_yet' without reaching the results "
             "table. Audit logs result_poll_throttled."
         ),
@@ -787,14 +775,30 @@ VARIANTS = [
         "uses_arbiter": True,
         "preconditions": [
             ("deposit", "h_consumed", {"x": 1}, "result"),
-            ("consume", "h_consumed"),
+            ("consume", "h_consumed", results.REDELIVERY_S + 60),
         ],
         "expected": lambda r: r == {"status": "not_yet"},
         "description": (
-            "Poll a handle whose entry was already retrieved. The "
-            "§4.8 idempotent-retrieval invariant: subsequent polls "
-            "return 'not_yet' indistinguishably from never-existed. "
+            "Poll a handle whose entry was retrieved more than a day "
+            "ago (§4.8): the payload is erased and the answer is "
+            "'not_yet', like for a handle that never existed. "
             "Audit logs result_poll_already_consumed."
+        ),
+    },
+    {
+        "path": ("result", "poll", "asked-again"),
+        "petcli_args": ["result", "poll", "--handle", "h_again"],
+        "uses_arbiter": True,
+        "preconditions": [
+            ("deposit", "h_again", {"x": 1}, "result"),
+            ("consume", "h_again", 60),
+        ],
+        "expected": lambda r: r == {"status": "result", "result": {"x": 1}},
+        "description": (
+            "Poll a handle whose entry was retrieved a minute ago "
+            "(§4.8): the first reply may have been lost on the way, "
+            "so the same result comes again. Audit logs result_poll_ok "
+            "with again = true."
         ),
     },
     {
@@ -847,7 +851,7 @@ VARIANTS = [
             "wire carries the same received-ack a pass returns; audit "
             "carries decision_refuse_denomination with the requested "
             "amount plus the decision_defer_rejection tail (handle + "
-            "the rejection window's committed ready_at)."
+            "its committed ready_at)."
         ),
     },
     # --- submit manage-bitcoin: the registry gate. State-changing ops
@@ -875,7 +879,7 @@ VARIANTS = [
             "fails (bad checksum or unknown - either way non-`ok`). "
             "The refusal is DEFERRED: the gateway returns the same "
             "received-ack a gate-passed write returns (petcli stamps "
-            "the §5.2 local 30s estimate on it), so submit is "
+            "the §5.2 local 120s estimate on it), so submit is "
             "indistinguishable from a pass and the refusal surfaces "
             "only on a later poll. Audit logs decision_refuse_registry."
         ),
@@ -885,11 +889,10 @@ VARIANTS = [
     # on the operator's standing-approvals config (GLOSSARY 'Standing
     # approvals', §6). The parked-* variants exercise the default-
     # pause path (empty config = HITL every write); the allowed-by-*
-    # variants stage a matching rule and let the call through to
-    # dispatch (which currently returns the not_implemented marker
-    # because the write executor is still a stub). These two
-    # variants together prove the standing-approvals gate fires
-    # AFTER the registry and is distinct from the unknown-op HITL.
+    # variants stage a matching rule and let the call through to the
+    # timing layer. These two variants together prove the
+    # standing-approvals gate fires AFTER the registry and is distinct
+    # from the unknown-op HITL.
     {
         "path": ("submit", "manage-bitcoin", "parked-no-standing-approval"),
         "petcli_args": [
@@ -941,9 +944,8 @@ VARIANTS = [
             "standing-approval rule matches (op + destination + amount "
             "under max). Both gates pass; the gateway enqueues the write "
             "on the timing layer and acknowledges with an opaque handle "
-            "(status 'received') - the real executor path, no "
-            "not_implemented stub - which the petitioner later polls for "
-            "the drained on-chain result. arbiter-events.log must "
+            "(status 'received'), which the petitioner later polls for "
+            "the on-chain result. arbiter-events.log must "
             "contain standing_approval_match and decision_allow."
         ),
     },
@@ -1020,7 +1022,7 @@ VARIANTS = [
         "description": (
             "Wallet real total 150_000 sat (0.00150000 BTC from the "
             "fake bitcoin-cli) -> natural tier T1. With no prior "
-            "scale_state row, the refresh's scale.present() call "
+            "cloak state, the refresh's scale.present() call "
             "initializes the cloak at T1 (test-mode deterministic "
             "scale 0.1) and presents 150_000 * 0.1 = 15_000 (on-grid); "
             "the read serves it verbatim. Confirms the cloak's init "
@@ -1065,7 +1067,7 @@ VARIANTS = [
             # the GLOSSARY's 'drift > range' property: real grew past
             # 100k while active_tier is still T0, presented = 150_000
             # deliberately exceeds the 0-100k window.
-            ("seed_scale_state", 0, 1.0, 1, 0.1, 3600.0),
+            ("seed_scale_state", "query_balance", 0, 1.0, 1, 0.1, 3600.0),
             ("refresh_snapshots",),
         ],
         "expected": lambda r: r == {
@@ -1074,7 +1076,7 @@ VARIANTS = [
         },
         "forbidden_audit_events": ["scale_tier_shift_applied"],
         "description": (
-            "Pending tier shift, future due_at. scale_state was seeded "
+            "Pending tier shift, future due_at. The cloak was seeded "
             "with active_tier=0 / target_tier=1 / due_at=now+1h before "
             "the snapshot refresh; present(150_000) at refresh time "
             "sees the pending transition is not yet due, uses the OLD "
@@ -1098,7 +1100,7 @@ VARIANTS = [
             # 5s AGO. The refresh's present() must auto-apply the
             # shift, audit-log scale_tier_shift_applied, and store at
             # the new scale: 150_000 * 0.1 = 15_000.
-            ("seed_scale_state", 0, 1.0, 1, 0.1, -5.0),
+            ("seed_scale_state", "query_balance", 0, 1.0, 1, 0.1, -5.0),
             ("refresh_snapshots",),
         ],
         "expected": lambda r: r == {
@@ -1108,7 +1110,7 @@ VARIANTS = [
         "expected_audit_events": ["scale_tier_shift_applied"],
         "description": (
             "Past-due tier shift applies at the epoch boundary (doc 15 "
-            "invariant 2). scale_state was seeded with active_tier=0 / "
+            "invariant 2). The cloak was seeded with active_tier=0 / "
             "target_tier=1 / due_at=now-5s; the snapshot refresh "
             "drives present(150_000), which applies the pending shift "
             "atomically (active becomes T1 / 0.1, target_* cleared, "
@@ -1232,13 +1234,13 @@ VARIANTS = [
             # A tier shift is pending but far from due when the epoch's
             # refresh runs: present(150_000) stores under the OLD T0
             # scale (drift > range), served 150_000.
-            ("seed_scale_state", 0, 1.0, 1, 0.1, 3600.0),
+            ("seed_scale_state", "query_balance", 0, 1.0, 1, 0.1, 3600.0),
             ("refresh_snapshots",),
             # The shift comes due MID-epoch (due_at rewound to the
             # past, no refresh afterwards). A live-read gateway would
             # apply it on the next present() call and move the value
             # at poll resolution - leaking the shift moment.
-            ("seed_scale_state", 0, 1.0, 1, 0.1, -5.0),
+            ("seed_scale_state", "query_balance", 0, 1.0, 1, 0.1, -5.0),
         ],
         "expected": lambda r: r == {
             "status": "ok",
@@ -1419,8 +1421,8 @@ VARIANTS = [
             "the same treatment as balance - capacity changes are "
             "public funding/closing txs, so their timestamps are "
             "maximally identifying). The refresh reads "
-            "lnd.channelbalance() via the fake lncli (local=50000, "
-            "remote=30000), aggregates to 80000, presents (T0 no-op), "
+            "lnd.capacity_sats() via the fake lncli (two channels, "
+            "50000 and 30000), presents their sum (T0 no-op), "
             "grids, and stores; the read serves it verbatim and audit-"
             "logs capacity_served (+ age), with capacity_read gone. "
             "Per-channel detail is suppressed (aggregate-by-default, "
@@ -1521,8 +1523,7 @@ VARIANTS = [
             "amount_msats=1_000_000 rounds up to 1000 sats; "
             "max_amount_sats=50000 admits it. Both gates pass; the "
             "gateway enqueues the write and acknowledges with a handle "
-            "(status 'received') - the real executor path, no "
-            "not_implemented stub. arbiter-events.log contains "
+            "(status 'received'). arbiter-events.log contains "
             "standing_approval_match and decision_allow."
         ),
     },
@@ -1784,9 +1785,8 @@ VARIANTS = [
             "ops, doc 07 §3 - amount under max). Both gates pass; the "
             "gateway enqueues the fund and acknowledges with a handle "
             "(status 'received'); the executor drains it against the "
-            "pinned mint + our LND (run under --live). arbiter-"
-            "events.log contains standing_approval_match and "
-            "decision_allow."
+            "pinned mint + our LND. arbiter-events.log contains "
+            "standing_approval_match and decision_allow."
         ),
     },
     # --- defund_ecash gate pipeline: standing approvals -> dispatch
@@ -1843,7 +1843,7 @@ VARIANTS = [
             "the gate passes, the gateway enqueues the defund and "
             "acknowledges with a handle (status 'received'); the "
             "executor drains it - swap-claim at the pinned mint, melt "
-            "to our LND (run under --live). arbiter-events.log contains "
+            "to our LND. arbiter-events.log contains "
             "standing_approval_match and decision_allow."
         ),
     },
@@ -2074,11 +2074,11 @@ def _run_variant(variant):
 
         # Bitcoind / LND infrastructure events. Read variants dispatch
         # against the fake backend binaries installed at module-import
-        # time; write variants stop at a gateway gate or the
-        # not_implemented dispatch stub before reaching a backend
-        # module. The runner does not capture per-variant fake-binary
-        # stdout (the fake's reply lands in the petcli response and is
-        # therefore already in result.json); the log records which
+        # time; write variants stop at a gateway gate or at the
+        # acknowledgment before reaching a backend module. The runner
+        # does not capture per-variant fake-binary stdout (the fake's
+        # reply lands in the petcli response and is therefore already in
+        # result.json); the log records which
         # deployment mode this variant ran under so a non-AI reviewer
         # can tell at a glance.
         if not variant.get("uses_arbiter", True):
@@ -2104,7 +2104,7 @@ def _run_variant(variant):
                 "fake bitcoin-cli at $BITCOIN_CLI_BIN, and the petcli "
                 "read itself never touches a backend; write variants stop "
                 "at the recipient-address-registry / standing-approvals "
-                "gates or the not_implemented dispatch stub before "
+                "gates or at the acknowledgment before "
                 "reaching bitcoin.py; Lightning- and eCash-extension ops "
                 "refuse at the mode gate (decision_refuse_mode). "
                 "arbiter/src/lnd.py and arbiter/src/ecash.py are never "
@@ -2120,8 +2120,8 @@ def _run_variant(variant):
                 "(the LND wallet backs query_balance in this mode, and "
                 "query_channels always) against the fake lncli at "
                 "$LNCLI_BIN; eCash writes stop at the allowance / "
-                "standing-approvals gates or the not_implemented dispatch "
-                "stub before any mint call - arbiter/src/ecash.py is "
+                "standing-approvals gates or at the acknowledgment "
+                "before any mint call - arbiter/src/ecash.py is "
                 "imported only for the fund_ecash allowance lookup and no "
                 "cashu subprocess ever runs (CASHU_BIN / CASHU_MINT_URL "
                 "are deliberately unset; an unexpected arbiter-side mint "
@@ -2137,8 +2137,8 @@ def _run_variant(variant):
                 "query_channels always) against the fake lncli at "
                 "$LNCLI_BIN, and the petcli read itself never touches a "
                 "backend; Lightning writes stop at the registry / "
-                "standing-approvals gates or the not_implemented dispatch "
-                "stub; eCash-extension ops refuse at the mode gate "
+                "standing-approvals gates or at the acknowledgment; "
+                "eCash-extension ops refuse at the mode gate "
                 "(decision_refuse_mode - the eCash rung is its own "
                 "opt-in; arbiter/src/ecash.py stays unimported, the "
                 "runner asserts it). No live bitcoind / LND / mint "
@@ -2235,273 +2235,6 @@ def _run_variant(variant):
                 pass
 
 
-# === Live signet round-trips (--live) ===============================
-#
-# The default suite above is fake-backed and proves the gateway hands
-# every gate-passed write to the timing layer (status 'received', not
-# the old not_implemented stub). --live adds the other half of the
-# acceptance bar: it drives the SAME executor the gateway enqueues to
-# against the real Mutinynet signet infra - the LND node and the mint -
-# and exercises all four write ops for real. The three round-trips
-# cover the four ops: an on-chain send (manage_bitcoin), a Lightning pay
-# (manage_lightning), and an eCash mint+melt (fund_ecash + defund_ecash).
-# Each asserts a real executor result (sent / funded / defunded), never
-# a failure or the not_implemented stub.
-#
-# No bitcoind runs in this deployment, so manage_bitcoin uses the LND
-# on-chain wallet (lnd.sendcoins) under SPACER_MODE=ecash - the same
-# backend split query_balance already makes (gateway._dispatch). The
-# round-trips force-drain (now=far) past the action/result delay
-# windows; the handlers' own mint-boundary gaps (doc 07 §6 T1) still
-# run.
-
-_LIVE_LNCLI = Path.home() / "spacer" / "arbiter" / "bin" / "lncli"
-_LIVE_LND_DIR = Path.home() / "spacer" / "arbiter" / "lnd"
-_LIVE_CASHU = Path.home() / "spacer" / "arbiter" / "bin" / "cashu"
-_LIVE_RPCSERVER = "first-test.u.voltageapp.io:10009"
-_LIVE_MINT_URL = "https://cashu.mutinynet.com"
-
-
-def _live_env():
-    """Point the backend wrappers at the real signet infra, overriding
-    the fake binaries the module installed at import. Each wrapper reads
-    these per call, so setting them before driving the executor is
-    enough. SPACER_MODE=ecash selects the LND on-chain wallet for
-    manage_bitcoin and arms the eCash writes; SPACER_TIMING_MODE=test
-    keeps the windows short and supplies the mint-boundary gaps. The
-    longer timeouts cover live LN pathfinding / mint round-trips.
-
-    The arbiter cashu wallet uses a FRESH temp CASHU_DIR per run, not
-    the persistent ~/spacer/arbiter/ecash: that wallet accumulates
-    stuck pending proofs across runs (the residue of any melt that does
-    not settle) which corrupt a later receive/melt, making the gate
-    flaky. A clean dir per run keeps the round-trip deterministic; the
-    real mint + LND node are still exercised - only the local wallet DB
-    is test-scoped. No CASHU_WALLET: ecash.py uses the default wallet
-    (a named wallet breaks nutshell 0.18.1 `receive`)."""
-    os.environ["LNCLI_BIN"] = str(_LIVE_LNCLI)
-    os.environ["LNCLI_RPCSERVER"] = _LIVE_RPCSERVER
-    os.environ["LNCLI_TLSCERT"] = str(_LIVE_LND_DIR / "tls.cert")
-    os.environ["LNCLI_MACAROON"] = str(_LIVE_LND_DIR / "admin.macaroon")
-    os.environ["LNCLI_NETWORK"] = "signet"
-    os.environ["LNCLI_TIMEOUT_S"] = "120"
-    os.environ["CASHU_BIN"] = str(_LIVE_CASHU)
-    os.environ["CASHU_MINT_URL"] = _LIVE_MINT_URL
-    os.environ.pop("CASHU_WALLET", None)
-    os.environ["CASHU_DIR"] = tempfile.mkdtemp(prefix="exit-loop-live-arb-")
-    os.environ["CASHU_TIMEOUT_S"] = "120"
-    os.environ["SPACER_MODE"] = "ecash"
-    os.environ["SPACER_TIMING_MODE"] = "test"
-
-
-def _ai_custody_hop(token):
-    """Pass a fund token through a separate petitioner-side cashu wallet
-    - receive, then re-send - so it returns as a fresh token whose
-    proofs the arbiter has NOT already minted.
-
-    This mirrors the doc 07 §3 custody split: the AI holds the float in
-    its own wallet, and a defund returns a token the AI re-serialized.
-    nutshell will not swap-claim a token whose proofs are already in the
-    receiving wallet, so the arbiter cannot defund its own just-minted
-    token directly; the hop is what makes the live defund a genuine
-    round-trip. Uses the default wallet in its own CASHU_DIR (named
-    wallets break `receive`)."""
-    pet_dir = tempfile.mkdtemp(prefix="exit-loop-live-pet-")
-    env = dict(os.environ, CASHU_DIR=pet_dir)
-    base = [str(_LIVE_CASHU), f"--host={_LIVE_MINT_URL}"]
-
-    def run(*a):
-        return subprocess.run(
-            base + list(a), capture_output=True, text=True, timeout=120, env=env
-        )
-
-    r = run("receive", token)
-    if r.returncode != 0:
-        raise RuntimeError(f"AI-hop receive failed: {r.stderr.strip()[:150]}")
-    m = re.search(r"Balance:\s*([0-9]+)\s*sat", run("balance").stdout)
-    amount = int(m.group(1)) if m else 0
-    if amount <= 0:
-        raise RuntimeError("AI-hop wallet empty after receive")
-    s = run("send", "-y", "-d", str(amount))
-    m2 = re.search(r"(cashu[AB][A-Za-z0-9_=-]{20,})", s.stdout)
-    if not m2:
-        raise RuntimeError(f"AI-hop send produced no token: {s.stdout.strip()[:150]}")
-    return m2.group(1)
-
-
-def _lncli_json(*args):
-    """Call the real lncli with the connection flags and parse its JSON
-    stdout. Live-test setup only (a fresh receive address); the executor
-    itself drives lnd.py, not this helper."""
-    cmd = [
-        str(_LIVE_LNCLI),
-        f"--rpcserver={_LIVE_RPCSERVER}",
-        f"--tlscertpath={_LIVE_LND_DIR / 'tls.cert'}",
-        f"--macaroonpath={_LIVE_LND_DIR / 'admin.macaroon'}",
-        "--network=signet",
-    ] + [str(a) for a in args]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if proc.returncode != 0:
-        raise RuntimeError(f"lncli {args}: {proc.stderr.strip()}")
-    return json.loads(proc.stdout)
-
-
-def _live_audit_field(live_dir, event, field):
-    """Best-effort: the `field` from the latest audit record of `event`
-    in the live run's log, or None. For the human-readable fee / txid
-    report lines only (audit payload, doc 05 §4.5)."""
-    log = live_dir / "audit.log"
-    if not log.exists():
-        return None
-    found = None
-    for line in log.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if rec.get("event") == event:
-            found = (rec.get("payload") or {}).get(field, found)
-    return found
-
-
-def _drive_executor(handle, op, params, far):
-    """Enqueue one action and force-drain it through the real executor -
-    the production execute -> deliver -> poll path - returning
-    (poll_status, payload). now=far bypasses the action/result delay
-    windows so the live test does not wait them out; the handler's own
-    mint-boundary sleeps still run."""
-    import executor
-    timing.enqueue_action(handle, op, params)
-    executor.execute_due_actions(now=far)
-    executor.deliver_due_results(now=far)
-    status, payload, _kind = results.poll(handle)
-    return status, payload
-
-
-def run_live_roundtrips():
-    """Run the three live signet round-trips against the real LND node
-    and mint, driving the same executor the gateway enqueues to. Returns
-    True iff all three pass. Prints a PASS/FAIL line per round-trip plus
-    the operator-side fees (funded != received, doc 07 §10.4) from the
-    audit log; on any failure it dumps the live audit events so the
-    cause is debuggable."""
-    print()
-    print("--- live signet round-trips (--live) ---")
-    _live_env()
-
-    live_dir = Path(tempfile.mkdtemp(prefix="exit-loop-live-"))
-    audit.configure(live_dir / "audit.log")
-    state.configure(live_dir / "state.db")
-    state.migrate()
-    import ecash
-    import executor  # noqa: F401  (used via _drive_executor)
-    far = time.time() + 10_000.0
-
-    oks = []
-
-    # --- round-trip 1: manage_bitcoin (on-chain, LND wallet) ----------
-    try:
-        addr = _lncli_json("newaddress", "p2wkh")["address"]
-        status, payload = _drive_executor(
-            "live_manage_bitcoin", "manage_bitcoin",
-            {"recipient_address": addr, "amount_sats": 2000}, far,
-        )
-        ok = status == "result" and payload.get("status") == "sent"
-        txid = _live_audit_field(live_dir, "manage_bitcoin_executed", "txid")
-        print(f"{'PASS' if ok else 'FAIL'}  live/manage_bitcoin  "
-              f"(2000 sat on-chain -> {addr}; txid={txid})")
-        if not ok:
-            print(f"      -> result={payload}")
-        oks.append(ok)
-    except Exception as e:
-        print(f"FAIL  live/manage_bitcoin  -> {e}")
-        oks.append(False)
-
-    # --- round-trip 2: manage_lightning (pay a bolt11 over the channel)
-    # A fresh mint quote is a real, payable bolt11 that routes over our
-    # one channel (us -> faucet -> mint), exercising lnd.payinvoice end
-    # to end; we pay it without issuing proofs (the value parks at the
-    # mint, a small deliberate test cost).
-    try:
-        bolt11, _qid = executor._parse_mint_quote(ecash.mint_quote(100))
-        status, payload = _drive_executor(
-            "live_manage_lightning", "manage_lightning",
-            {"recipient_address": bolt11, "amount_sats": 100}, far,
-        )
-        ok = status == "result" and payload.get("status") == "sent"
-        fee = _live_audit_field(
-            live_dir, "manage_lightning_executed", "ln_routing_fee_msat"
-        )
-        print(f"{'PASS' if ok else 'FAIL'}  live/manage_lightning  "
-              f"(100 sat; routing_fee_msat={fee})")
-        if not ok:
-            print(f"      -> result={payload}")
-        oks.append(ok)
-    except Exception as e:
-        print(f"FAIL  live/manage_lightning  -> {e}")
-        oks.append(False)
-
-    # --- round-trip 3: eCash fund 5000 -> AI hop -> defund ----------
-    # Fund pushes 5000 outbound (creating the inbound the defund needs);
-    # the token then passes through a petitioner wallet (the AI custody
-    # hop, doc 07 §3) so the arbiter defunds a token it did not mint;
-    # defund melts back a fresh invoice sized below 5000 for the mint's
-    # melt-fee reserve, so funded (5000) != received (credited).
-    try:
-        s_fund, p_fund = _drive_executor(
-            "live_fund_ecash", "fund_ecash", {"amount_sats": 5000}, far,
-        )
-        fund_ok = (
-            s_fund == "result"
-            and p_fund.get("status") == "funded"
-            and isinstance(p_fund.get("token"), str)
-            and p_fund["token"].startswith("cashu")
-        )
-        fund_fee = _live_audit_field(
-            live_dir, "ecash_fund_executed", "ln_routing_fee_msat"
-        )
-        print(f"{'PASS' if fund_ok else 'FAIL'}  live/ecash_fund  "
-              f"(5000 sat minted; ln_routing_fee_msat={fund_fee})")
-        if not fund_ok:
-            print(f"      -> result={p_fund}")
-        defund_ok = False
-        if fund_ok:
-            defund_token = _ai_custody_hop(p_fund["token"])
-            s_def, p_def = _drive_executor(
-                "live_defund_ecash", "defund_ecash",
-                {"token": defund_token}, far,
-            )
-            defund_ok = s_def == "result" and p_def.get("status") == "defunded"
-            credited = _live_audit_field(
-                live_dir, "ecash_defund_executed", "credited_sats"
-            )
-            melt_fee = _live_audit_field(
-                live_dir, "ecash_defund_executed", "melt_fee_sat"
-            )
-            claimed = p_def.get("amount_sats") if isinstance(p_def, dict) else None
-            print(f"{'PASS' if defund_ok else 'FAIL'}  live/ecash_defund  "
-                  f"({claimed} claimed; credited={credited}, "
-                  f"melt_fee_sat={melt_fee})")
-            if not defund_ok:
-                print(f"      -> result={p_def}")
-        oks.append(fund_ok and defund_ok)
-    except Exception as e:
-        print(f"FAIL  live/ecash_roundtrip  -> {e}")
-        oks.append(False)
-
-    all_ok = len(oks) == 3 and all(oks)
-    print()
-    print(f"live round-trips: {sum(1 for o in oks if o)}/3 passed")
-    if not all_ok:
-        log = live_dir / "audit.log"
-        if log.exists():
-            print("--- live audit events ---")
-            print(log.read_text())
-    return all_ok
-
-
 # === Driver =========================================================
 
 def main(argv=None):
@@ -2512,21 +2245,12 @@ def main(argv=None):
     artifact set always reflects the current manifest run. exit-loop/
     README.md is left in place (documentation, not a run artifact).
 
-    Default (no flags): exit 0 only when every fake-backed variant
-    passes; the §10 closed loop terminates only on that condition.
-
-    --live: ALSO run the three live signet round-trips against the real
-    LND node + mint (run_live_roundtrips), exercising all four write
-    ops through the real executor. Exit 0 only when the fake-backed
-    suite AND all three live round-trips pass - the sp-uwa0v0 acceptance
-    bar. If the fake-backed suite fails the live round-trips are skipped
-    (the wiring is already broken; no point spending real sats).
+    Exit 0 only when every variant passes; the §10 closed loop
+    terminates only on that condition. Nothing here can move real
+    money: every backend is a fake.
     """
     argv = sys.argv[1:] if argv is None else argv
-    live = argv == ["--live"]
-    if argv and not live:
-        # Unknown flags fail loudly. The only option is --live; anything
-        # else is surfaced rather than silently ignored.
+    if argv:
         print(f"unknown arguments: {argv}", file=sys.stderr)
         return 2
 
@@ -2603,10 +2327,8 @@ def main(argv=None):
             print(f"      -> {err}")
 
     # The mint-contract gate (design doc 10 §3; impl companion §2):
-    # the build-time cashu CLI contract test under arbiter/ops/. Its
-    # parser fixtures run everywhere; the live layer (version pin +
-    # ephemeral loopback mint + settled/pending melt + DLEQ-at-
-    # receive) runs when the pinned nutshell CLI is installed and
+    # the build-time cashu CLI contract test under arbiter/ops/. It
+    # runs when the pinned nutshell CLI is installed and
     # self-SKIPs otherwise, so this suite stays hermetic on mint-less
     # checkouts while a checkout with the CLI cannot land green on a
     # drifted or DLEQ-regressed nutshell. A subprocess, not an
@@ -2626,15 +2348,19 @@ def main(argv=None):
             timeout=300,
         )
         gate_ok = gate_proc.returncode == 0
+        gate_skipped = gate_proc.returncode == 77  # its "nothing to test"
         gate_err = "" if gate_ok else " | ".join(
             line for line in (
                 gate_proc.stdout + gate_proc.stderr
             ).strip().splitlines()[-12:] if line.strip()
         )
     except subprocess.TimeoutExpired:
-        gate_ok = False
+        gate_ok = gate_skipped = False
         gate_err = "mint contract test timed out after 300s"
-    if gate_ok:
+    if gate_skipped:
+        checks_total -= 1
+        print(f"SKIP  {gate_name}: no cashu CLI here")
+    elif gate_ok:
         print(f"PASS  {gate_name}")
         passed_paths.append(gate_name)
     else:
@@ -2650,15 +2376,7 @@ def main(argv=None):
         for path_str, err in failed:
             print(f"  - {path_str}: {err}")
 
-    if not live:
-        return 0 if not failed else 1
-
-    # --live: the fake-backed suite must pass before spending real sats.
-    if failed:
-        print()
-        print("skipping live round-trips: fake-backed suite failed")
-        return 1
-    return 0 if run_live_roundtrips() else 1
+    return 0 if not failed else 1
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
-{"event":"gateway_start","payload":{"host":"127.0.0.1","port":59115},"ts":"2026-07-23T15:38:22Z"}
-{"event":"request_received","payload":{"amount_sats":1000,"op":"fund_ecash"},"ts":"2026-07-23T15:38:22Z"}
-{"event":"decision_refuse_mode","payload":{"op":"fund_ecash","reason":"advanced_extension_disabled"},"ts":"2026-07-23T15:38:22Z"}
-{"event":"decision_defer_rejection","payload":{"handle":"nFi6nN3SS8uF9BD4Sa1rOg","hold_s":3.663,"op":"fund_ecash","ready_at":1784821105.89},"ts":"2026-07-23T15:38:22Z"}
-{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0472,"work_s":0.0028},"ts":"2026-07-23T15:38:22Z"}
-{"event":"disclosure","payload":{"body":{"handle":"nFi6nN3SS8uF9BD4Sa1rOg","status":"received"}},"ts":"2026-07-23T15:38:22Z"}
+{"event":"gateway_start","payload":{"host":"127.0.0.1","port":63631},"ts":"2026-12-26T01:09:58Z"}
+{"event":"request_received","payload":{"amount_sats":1000,"handle":"3f89e98fc0c32f1d7407a1626c99bce0","op":"fund_ecash"},"ts":"2026-12-26T01:09:59Z"}
+{"event":"decision_refuse_mode","payload":{"op":"fund_ecash","reason":"advanced_extension_disabled"},"ts":"2026-12-26T01:09:59Z"}
+{"event":"decision_defer_rejection","payload":{"handle":"3f89e98fc0c32f1d7407a1626c99bce0","hold_s":17.591,"op":"fund_ecash","ready_at":1798247416.601},"ts":"2026-12-26T01:09:59Z"}
+{"event":"disclosure","payload":{"body":{"handle":"3f89e98fc0c32f1d7407a1626c99bce0","status":"received"}},"ts":"2026-12-26T01:09:59Z"}
+{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0494,"work_s":0.0006},"ts":"2026-12-26T01:09:59Z"}

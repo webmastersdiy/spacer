@@ -16,8 +16,7 @@ bitcoin/
 # LND datadir / credentials.
 lnd/
 
-# nutshell eCash wallet datadir (doc 07 §3: the arbiter's transient
-# eCash custody during fund/defund execution).
+# nutshell eCash wallets, one for every funding (doc 07 §3).
 ecash/
 
 # Catch-all for any other transient runtime that does not fit one of
@@ -34,3 +33,12 @@ __pycache__/
 *.db-wal
 *.db-shm
 .DS_Store
+
+# Credentials, in case one lands outside the directories above. The
+# snapshot history is no place for them.
+*.macaroon
+*.tls.cert
+tls.cert
+*.key
+*.pem
+.env

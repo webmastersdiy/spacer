@@ -1,7 +1,7 @@
 # eCash live test mint: selection and Lightning round-trip flow
 
 **Date:** 2026-06-18
-**Status:** mint selected, round-trip designed AND **executed** (sp-uwa0v0): the now-landed fund/defund executor drives the live round-trip through `exit_loop_runner.py --live`, passing deterministically. Results, fees, and the verified CLI surface are in the findings companion; the binding decisions the run forced are folded back into §3-§4 below.
+**Status:** mint selected, round-trip designed AND **executed** (sp-uwa0v0): the fund/defund executor drove the live round-trip through a `--live` gate of the exit loop, which passed deterministically and has since been removed (doc 05 §10). Results, fees, and the verified CLI surface are in the findings companion; the binding decisions the run forced are folded back into §3-§4 below.
 **Context:** This is the live-mint doc that `07--2026-06-12-0916-ecash-extension.md` §2 and §9 promised would be "documented as its own NN doc when stood up" (the work tracked as sp-2hwco4.4). It records which [mint](../../GLOSSARY.md#mint) the operator-pinned `CASHU_MINT_URL` should point at for the test environment and the Lightning round-trip - mint -> hold -> melt - that exercises `fund_ecash` / `defund_ecash` against a real mint. The inconclusive and operational residue (un-run results, fee specifics, CLI-surface verification, local install gaps, reference-only self-host config) is split into the findings companion so this design record stays clean.
 **Companion:** [`../findings/00--2026-06-18-0629-ecash-live-test-mint-status.md`](../findings/00--2026-06-18-0629-ecash-live-test-mint-status.md) (results + gaps + reference config).
 **Related:**
@@ -58,13 +58,13 @@ The flow was the reference behavior for the pieces doc 07 §11 left deferred; ru
 
 - **the fund/defund executor** - `gateway.py` now enqueues an approved `fund_ecash` / `defund_ecash` on the timing layer and `executor.py` drains it against the mint + Node A. No `not_implemented` stub remains for any write op (the four named write ops; only an unknown op keeps it). Binding constraints the live run forced:
   - **Default cashu wallet, never `--wallet NAME`.** nutshell 0.18.1's `receive` ignores `--wallet`, writing swapped-in proofs to the default wallet's DB while `balance`/`pay` read the named one - so a named-wallet defund melts against an empty wallet. `ecash.py` uses the default wallet; `CASHU_DIR` alone isolates a deployment's wallet.
-  - **A settled melt, not a zero exit.** `cashu pay` exits 0 even when the mint's LN payment is only pending (our invoice unpaid, proofs reserved). The defund handler requires the actual settlement signal (preimage) before reporting `defunded`; otherwise it reports a false success while the value never returns.
+  - **A settled melt, not a zero exit.** `cashu pay` exits 0 even when the mint's LN payment is only pending (our invoice unpaid, proofs reserved). The defund handler therefore asks our own LND whether its invoice is settled; neither the exit code nor the mint's word counts.
   - **`manage_bitcoin` rides the LND on-chain wallet** (`lnd.sendcoins`) whenever a Lightning/eCash extension is on, falling back to bitcoind only in the onchain default - the same backend split `query_balance` already makes. This deployment has no bitcoind, so the live on-chain send is necessarily the LND path.
 - **the nutshell CLI surface** assumed by `ecash.py` - now verified against the live binary (findings §3);
 - **the fee surfaces** the per-op fee audit needs (doc 07 §10.4) - measured (findings §2): funded != credited is dominated by the deliberate melt reserve, with ~1-2 sat genuine LN/mint fee;
 - **the mint-leg micro-timing** (doc 07 §6 T1, `timing.mint_gap_s()`) - now ridden by the executor between live mint-facing steps.
 
-The live defund also depends on the doc 07 §3 custody split being real: the arbiter cannot defund a token it just minted (nutshell will not swap-claim a token whose proofs the wallet already holds), so the value must round-trip through the AI's own wallet first - which the `--live` harness simulates with a separate petitioner wallet.
+The live defund also depends on the doc 07 §3 custody split being real: the arbiter cannot defund a token it just minted (nutshell will not swap-claim a token whose proofs the wallet already holds), so the value must round-trip through the AI's own wallet first - which the harness simulated with a separate petitioner wallet.
 
 It does **not** change the threat model or the custody split (doc 07 §3-§5). The mint is in mitigation scope (doc 07 §1: the no-internal-mitigations rule covers the arbiter <-> local bitcoind / LND link only, not this external counterparty), so the mint-facing channels are exactly what this round-trip lets us measure rather than assume.
 

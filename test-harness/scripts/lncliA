@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Throwaway wrapper: lncli pointed at Voltage node A (first-test).
-exec "$HOME/spacer/arbiter/bin/lncli" \
-  --rpcserver=first-test.u.voltageapp.io:10009 \
-  --tlscertpath="$HOME/spacer/arbiter/lnd/first-test.tls.cert" \
-  --macaroonpath="$HOME/spacer/arbiter/lnd/first-test.admin.macaroon" \
-  --network=signet \
+# lncli pointed at the test node ("Node A" in the glossary), with the settings the
+# arbiter uses (arbiter/config/arbiter.env.example). The address is private: set it.
+exec "${LNCLI_BIN:-$HOME/spacer/arbiter/bin/lncli}" \
+  --rpcserver="${LNCLI_RPCSERVER:?set LNCLI_RPCSERVER to the host:port of the node}" \
+  --tlscertpath="${LNCLI_TLSCERT:-$HOME/spacer/arbiter/lnd/tls.cert}" \
+  --macaroonpath="${LNCLI_MACAROON:-$HOME/spacer/arbiter/lnd/admin.macaroon}" \
+  --network="${SPACER_NETWORK:-signet}" \
   "$@"

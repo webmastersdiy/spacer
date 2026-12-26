@@ -18,7 +18,9 @@ Invariants carried by this module (doc 15 §4):
    uniform draw from the band. It is never triggered, advanced, or
    delayed by wallet events - including refresh FAILURES, which
    reschedule on the same draw so the attempt cadence is identical
-   whether values change, hold, or the backend is down.
+   whether values change, hold, or the backend is down. The interval
+   counts from the end of the backend call, so that a node that answers
+   slowly is not asked without a pause.
 2. Full presentation runs at refresh time. Refresh = backend read ->
    scale.present() -> quantize -> store. A tier shift that comes due
    mid-epoch is applied by present() at the NEXT refresh, so the shift
@@ -91,6 +93,10 @@ CREATE TABLE IF NOT EXISTS read_snapshots (
 """
 state.register_schema(_SCHEMA)
 
+# When to try again for an op whose first refresh failed. It has no row
+# that could say so.
+_retry_at = {}
+
 
 def _mode():
     """Return "test" iff SPACER_TIMING_MODE=test; otherwise
@@ -129,7 +135,7 @@ def _refresh_window_s():
     raising here means no row is ever written outside test mode, so
     the gateway's no-snapshot refusal is the production behavior."""
     if _mode() == "test":
-        return random.uniform(_TEST_REFRESH_MIN_S, _TEST_REFRESH_MAX_S)
+        return random.SystemRandom().uniform(_TEST_REFRESH_MIN_S, _TEST_REFRESH_MAX_S)
     raise NotImplementedError(
         "production snapshot-refresh epoch is blocked on sp-77lxs.3 "
         "(dynamic window calculation, per-rail floors); set "
@@ -164,21 +170,18 @@ def _read_backend(op):
         # Advanced extension only; the sweep never asks for this op in
         # onchain mode (_active_read_ops).
         import lnd
-        raw = lnd.channelbalance()
-        local = int(raw.get("local_balance", {}).get("sat", "0"))
-        remote = int(raw.get("remote_balance", {}).get("sat", "0"))
-        return local + remote
+        return lnd.capacity_sats()
     raise ValueError(f"unknown read op {op!r}")
 
 
 def _next_refresh_at(op):
-    """Return the row's next_refresh_at, or None if no row exists."""
+    """When the op's next refresh is due, or None if there was none yet."""
     with state.connect() as conn:
         row = conn.execute(
             "SELECT next_refresh_at FROM read_snapshots WHERE op = ?",
             (op,),
         ).fetchone()
-    return None if row is None else row[0]
+    return _retry_at.get(op) if row is None else row[0]
 
 
 def refresh_due(now=None):
@@ -195,7 +198,9 @@ def refresh_due(now=None):
     swept = 0
     for op in _active_read_ops():
         due_at = _next_refresh_at(op)
-        if due_at is not None and due_at > cutoff:
+        # A date further ahead than any draw was written before the
+        # clock was set back: it counts as due.
+        if due_at is not None and cutoff < due_at <= cutoff + _TEST_REFRESH_MAX_S:
             continue
         _refresh_one(op)
         swept += 1
@@ -211,29 +216,29 @@ def _refresh_one(op):
     on the same oblivious clock (invariant 1: attempt cadence is
     event-independent, success or failure)."""
     delay_s = _refresh_window_s()
-    now = time.time()
     try:
         real = _read_backend(op)
     except Exception as e:
         # Backend outage (doc 15 §4.7): keep the last row serving,
         # surface the failure operator-side only, stay on the clock.
-        # With no row yet (outage at first-ever refresh) there is
-        # nothing to serve or reschedule; the next sweep retries and
-        # the gateway keeps refusing reads uniformly until the first
-        # successful refresh.
+        # With no row yet (outage at first-ever refresh) the gateway
+        # keeps refusing reads uniformly until the first successful
+        # refresh.
         audit.record(
             "snapshot_refresh_failed", {"op": op, "error": str(e)[:200]}
         )
+        _retry_at[op] = time.time() + delay_s
         with state.connect() as conn:
             conn.execute(
                 "UPDATE read_snapshots SET next_refresh_at = ? WHERE op = ?",
-                (now + delay_s, op),
+                (_retry_at[op], op),
             )
         return
+    now = time.time()
     # Full presentation at refresh time (doc 15 §4.2): a pending tier
     # shift past its due moment applies here, inside present(), so the
     # shift becomes visible only at an epoch boundary.
-    presented = scale.present(real)
+    presented = scale.present(op, real)
     served = _quantize(presented)
     with state.connect() as conn:
         conn.execute(
@@ -347,7 +352,7 @@ while [ $# -gt 0 ]; do
 done
 case "$1" in
   walletbalance) printf '{"total_balance":"60000","confirmed_balance":"60000","unconfirmed_balance":"0"}';;
-  channelbalance) printf '{"local_balance":{"sat":"50000","msat":"0"},"remote_balance":{"sat":"30000","msat":"0"}}';;
+  listchannels) printf '{"channels":[{"capacity":"50000"},{"capacity":"30000"}]}';;
   *) echo "fake lncli: unknown $1" >&2; exit 64;;
 esac
 """
@@ -356,9 +361,7 @@ esac
 
     os.environ["BITCOIN_CLI_BIN"] = str(fake_bitcoin)
     os.environ["BITCOIN_DATADIR"] = str(work)
-    os.environ["BITCOIN_CLI_TIMEOUT_S"] = "5"
     os.environ["LNCLI_BIN"] = str(fake_lncli)
-    os.environ["LNCLI_TIMEOUT_S"] = "5"
     os.environ.pop("BITCOIN_CLI_SCENARIO", None)
 
     audit.configure(work / "audit.log")
@@ -376,8 +379,21 @@ esac
         assert _quantize(50_999) == 50_000
         assert _quantize(51_000) == 51_000
 
-        # Nothing to serve before the first refresh.
+        # Nothing to serve before the first refresh. When it fails, the
+        # next try waits like any other.
         assert serve("query_balance") is None
+        os.environ["BITCOIN_CLI_BIN"] = str(work / "missing-binary")
+        assert (refresh_due(), refresh_due()) == (1, 0)
+        assert serve("query_balance") is None
+        assert refresh_due(now=time.time() + 60) == 1
+        os.environ["BITCOIN_CLI_BIN"] = str(fake_bitcoin)
+        _retry_at.clear()
+
+        # The clock is random within the band, or the refreshes would tell
+        # when a payment is made.
+        picked = sorted(_refresh_window_s() for _ in range(200))
+        assert _TEST_REFRESH_MIN_S <= picked[0] < _TEST_REFRESH_MIN_S + 2, picked
+        assert _TEST_REFRESH_MAX_S - 2 < picked[-1] <= _TEST_REFRESH_MAX_S, picked
 
         # First sweep (onchain mode): only query_balance is active;
         # missing row counts as due. 50_000 is T0 (cloak no-op) and
@@ -387,12 +403,10 @@ esac
         served, age = serve("query_balance")
         assert served == 50_000, served
         assert 0.0 <= age < 5.0, age
-        # The renewal clock landed inside the band.
-        due_at = _next_refresh_at("query_balance")
-        assert due_at is not None
-        lo = time.time() + _TEST_REFRESH_MIN_S - 5.0  # refresh ran moments ago
-        hi = time.time() + _TEST_REFRESH_MAX_S
-        assert lo <= due_at <= hi, (due_at, lo, hi)
+        # The renewal clock landed inside the band; the refresh ran
+        # moments ago.
+        due_in = _next_refresh_at("query_balance") - time.time()
+        assert _TEST_REFRESH_MIN_S - 1 <= due_in <= _TEST_REFRESH_MAX_S, due_in
 
         # Not due again yet: an immediate sweep refreshes nothing.
         assert refresh_due() == 0
@@ -438,6 +452,19 @@ esac
         assert serve("query_channels")[0] == 80_000
         assert serve("query_balance")[0] == 60_000
         os.environ.pop("SPACER_MODE", None)
+
+        # A row from the future (the clock was wrong when it was
+        # written) is due.
+        seed_for_test("query_balance", 1_000, far, far)
+        assert refresh_due() == 1 and serve("query_balance")[0] == 50_000
+
+        # The pause counts from the end of a slow call.
+        real_read = _read_backend
+        _read_backend = lambda op: time.sleep(0.3) or 50_000
+        real_window = _refresh_window_s
+        _refresh_window_s = lambda: 0.2
+        assert refresh_due(now=far) == 1 and refresh_due() == 0
+        _read_backend, _refresh_window_s = real_read, real_window
 
         # seed_for_test round-trips (the fixture path).
         seed_for_test("query_balance", 42_000, time.time() - 3.0, far)

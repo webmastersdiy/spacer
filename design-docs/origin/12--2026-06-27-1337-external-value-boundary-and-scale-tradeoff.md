@@ -123,7 +123,9 @@ network, ahead of the registry / allowance / standing-approval gates
 Because every executed amount is then one of a handful of common figures, the amount alone carries
 no correlation signal - it sits inside a large anonymity set by construction. The ladder is
 operator-configurable; a missing config fails safe to the built-in ladder (quantization is a
-privacy *enabler*, so the default is "on," unlike the allowance's "refuse all"). Note the eCash
+privacy *enabler*, so the default is "on," unlike the allowance's "refuse all"). A config with a typo
+allows nothing: falling back to the built-in ladder there would permit larger amounts than the
+operator tried to write down. Note the eCash
 wallet still decomposes a funded ladder amount into power-of-2 proofs internally - invisible on the
 LN leg, which sees only the ladder total; power-of-2 amounts are deliberately *not* the ladder,
 since they would stand out against human round-number traffic. Residual: `manage_lightning` executes

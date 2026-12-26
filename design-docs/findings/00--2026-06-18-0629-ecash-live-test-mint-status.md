@@ -1,7 +1,7 @@
 # eCash live test mint: status, gaps, and reference config
 
 **Date:** 2026-06-18
-**Status:** round-trip **executed** 2026-06-18 (sp-uwa0v0), driven by the now-landed executor through the `--live` gate; results below.
+**Status:** round-trip **executed** 2026-06-18 (sp-uwa0v0), driven by the executor through the exit loop's `--live` gate (removed since, doc 05 §10); results below.
 **Supports:** [`../origin/08--2026-06-18-0629-ecash-live-test-mint.md`](../origin/08--2026-06-18-0629-ecash-live-test-mint.md) (the decision and the flow).
 **Context:** the inconclusive and operational residue split out of doc 08 per the standing split rule (see [`README.md`](README.md)). Decision-grade content is in doc 08; this file holds what is un-run, unverified, volatile, or reference-only.
 
@@ -29,11 +29,16 @@ doc 07 §10.4's trio makes funded != received and defunded != credited. Observed
 
 - **mint input fees** - not charged by this mint on the mint or melt legs (issue credited the full 5,000; the melt consumed ~2 sat beyond the invoice amount).
 - **LN routing fees** - ~1 sat paying the mint quote (1,005 msat); the mint's payment back to us is its cost, invisible to our ledger beyond the credited amount.
-- **the melt fee reserve** - the dominant gap: the defund sizes the melt invoice at claimed minus `max(2, ceil(2% * claimed))` (executor `_melt_fee_reserve`), so 5,000 claimed -> 4,900 invoice. The reserve is a conservative pre-estimate of the mint's actual melt fee; the unspent remainder is the mint's, not refunded to a held proof in this flow.
+- **the melt fee reserve** - the dominant gap: the defund sizes the melt invoice at claimed minus `max(2, ceil(2% * claimed))` (executor `_melt_fee_reserve`; since 2026-12-25 it is 3% or 10 sats, whichever is more, because mints on mainnet keep up to 2%), so 5,000 claimed -> 4,900 invoice. The reserve is a conservative pre-estimate of the mint's actual melt fee; the unspent remainder is the mint's, not refunded to a held proof in this flow.
 
 So funded 5,000 != credited ~4,900, ~98% of which is the deliberate reserve, ~1-2 sat genuine LN/mint fee. The per-op fee audit (deferred, doc 07 §10.4) can read `ln_routing_fee_msat` / `credited_sats` from the executor's `ecash_fund_executed` / `ecash_defund_executed` audit events.
 
 ## 3. CLI-surface verification status - verified (nutshell 0.18.1)
+
+**2026-12-25: the pin moved to 0.21.0.** 0.18.1 cannot claim a token that a newer wallet made at a mint with the longer keyset ids of 2026. In the table below one thing changed: `send` has no `-y` any more, so `--yes` goes before the command. What the move turned up, with a 0.21.0 mint on one machine:
+
+- **A mint that charges for every coin refuses some melts, and would refuse them forever.** The wallet adds the mint's fee to the amount without noticing that the new amount can take more coins. At nutshell's default fee (0.1 sat per coin) that hit 45 of 276 melts from an empty wallet, and 5,000 sat every time. An invoice one or two sats smaller always went through, so the executor asks for one sat less with every try.
+- **`pip install cashu` fails** on any machine, over a library that only a mint needs. `arbiter/ops/cashu-requirements.txt` is the way around.
 
 Exercised against the live mint at sp-uy29gy/sp-uwa0v0. nutshell prints human-oriented text (not JSON) for every call except `decode` (JSON), so the executor parses stdout. Confirmed surface:
 
@@ -51,7 +56,7 @@ Exercised against the live mint at sp-uy29gy/sp-uwa0v0. nutshell prints human-or
 Surface gotchas the live run forced (also §1):
 
 - **`--wallet NAME` must NOT be used.** `receive` ignores it and writes proofs to the default wallet's DB while `balance`/`pay` read the named one. `ecash.py` uses the default wallet, isolating by `CASHU_DIR` (one wallet per dir; every op then shares one DB).
-- **`cashu pay` exits 0 on a pending melt.** Success requires the "Invoice paid"/preimage line, not exit code; the executor checks for it.
+- **`cashu pay` exits 0 on a pending melt.** Neither the exit code nor the printed text settles it; the executor asks our own LND whether the invoice is paid.
 - **DLEQ** is embedded via `send -d`; verification at receive is on by default (no flag needed) for a DLEQ-bearing token.
 
 ## 4. Local install gaps - resolved (2026-06-18)
@@ -67,7 +72,7 @@ For the day a **second** Mutinynet node + channel exists (doc 08 §1 explains wh
 
 ```
 MINT_BACKEND_BOLT11_SAT=LndRestWallet
-MINT_LND_REST_ENDPOINT=https://first-test.u.voltageapp.io:8080   # Voltage REST port, open
+MINT_LND_REST_ENDPOINT=https://<node host>:8080   # Voltage REST port
 MINT_LND_REST_MACAROON=<admin macaroon>     # from the Voltage dashboard (doc 00 §2)
 MINT_LND_REST_CERT=<TLS leaf cert>          # Let's Encrypt; or skip with:
 MINT_LND_REST_CERT_VERIFY=FALSE

@@ -18,7 +18,8 @@ Two regimes:
 - Test deployment (PETCLI_TEST_TIMING=1): the petitioner-side
   configuration declares that the arbiter is in test mode (§10).
   Test-mode windows are 5-15s for action delay and 5-15s for result
-  delay; the worst-case sum is 30s.
+  delay, and between the two the payment itself can take a minute or
+  more: two minutes.
 - Default: production-like deployment. Action and result delays both
   have ~12h floors per §4.6 and are randomized within dynamic windows.
   Without the dynamic-window calculation (sp-77lxs.3) the petitioner
@@ -33,8 +34,8 @@ loose (extra waiting) far better than one that is too tight (false
 """
 import os
 
-# Test mode: action upper 15s + result upper 15s = 30s (§10).
-_TEST_UPPER_BOUND_S = 30.0
+# Test mode: action upper 15s + the payment + result upper 15s (§10).
+_TEST_UPPER_BOUND_S = 120.0
 
 # Production placeholder: 24h sits above the 2 * ~12h floor of §4.6
 # while staying inside a single AI reasoning horizon.
@@ -67,11 +68,11 @@ if __name__ == "__main__":
         action_plus_result_window_s() == _DEFAULT_UPPER_BOUND_S
     ), "default regime must return 24h upper bound"
 
-    # Test-deployment regime: 30s upper bound.
+    # Test-deployment regime.
     os.environ["PETCLI_TEST_TIMING"] = "1"
     assert (
         action_plus_result_window_s() == _TEST_UPPER_BOUND_S
-    ), "PETCLI_TEST_TIMING=1 must return 30s upper bound"
+    ), "PETCLI_TEST_TIMING=1 must return the test upper bound"
 
     # Anything other than the exact string "1" stays in the default
     # regime - matches arbiter timing._mode()'s strict-opt-in pattern.

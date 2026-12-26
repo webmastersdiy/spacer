@@ -33,13 +33,10 @@ Measurement references are signet / Mutinynet / test-mint; no mainnet.
 ## 2. Build-time contract test (doc 10 §3, §8) - landed
 
 Landed as `arbiter/ops/mint_contract_test.py` (sp-xha), pinned via
-`config/cashu-pin.yaml`; **the module docstring is the spec**. Three
-layers: parser fixtures (always run), a version pin (`cashu info` must
-equal the pinned version, so an unreviewed CLI bump fails the build),
-and a live ephemeral FakeWallet nutshell mint driven through the
-arbiter's own `ecash.py` - covering the pending-exit-0 melt trap and
-DLEQ (presence asserted on send; bit-flipped proofs rejected, the
-intact original accepted as the control). Runs on every arbiter build.
+`config/cashu-pin.yaml`; **the module docstring is the spec**. Whether a
+melt settled is no longer read from the CLI's text (our own LND says
+so), so what the test holds down is a round trip by the executor itself,
+and DLEQ.
 
 ## 3. Monitoring runtime (doc 10 §3, §4)
 
@@ -48,8 +45,8 @@ intact original accepted as the control). Runs on every arbiter build.
   **arbiter-local and never reachable through the gateway** - the AI cannot read mint health or the
   detection thresholds (doc 10 §4, the threshold-leakage leak in §8).
 - **Passive capture (M1 / M2 / M4).** Hook the existing fund / defund path: record settled-vs-pending
-  melt outcome (M1), DLEQ pass / fail at receive (M2), and the `ln_routing_fee_msat` / `credited_sats`
-  deltas (M4) the executor already emits (doc 08 findings §2). No new mint-facing traffic, no new
+  melt outcome (M1), DLEQ pass / fail at receive (M2), and what each cycle costs (M4): the ledger already
+  counts what left our node and what came back (doc 07 §8). No new mint-facing traffic, no new
   correlation surface.
 - **Active probing (M3 / M5 / M6).** A scheduler draws the next probe time from a randomized
   distribution - **~30 min mean, full jitter** (doc 10 §9), e.g. an exponential inter-probe interval so

@@ -87,7 +87,7 @@ def _refuse_mode_records(mode, op, payload):
     Since sp-tb0, a recognized-but-disabled extension WRITE does not refuse
     synchronously: the mode gate audits decision_refuse_mode and DEFERS the
     refusal (received-ack + opaque handle; the uniform failed surfaces on a
-    later poll after the rejection window). This helper captures the whole
+    later poll, as late as a payment). This helper captures the whole
     petitioner-visible story: submit ack, then - after force-draining the
     rejection past its window, exactly as the executor's result drainer
     would - the one poll that returns the uniform failure.
@@ -125,6 +125,7 @@ def _refuse_mode_records(mode, op, payload):
             # handle, so the poll floor does not throttle it.
             for _h, _res, _kind in timing.due_results(now=time.time() + 60.0):
                 results.deposit(_h, _res, kind=_kind)
+                timing.drop_result(_h)
             poll_resp = post({"op": "poll", "handle": resp.get("handle")})
         finally:
             server.shutdown()
@@ -242,7 +243,7 @@ signet; every sat is a valueless test sat.
 Composed evidence slice: each op-block below is a verbatim real round-trip;
 blocks are ordered by the demo's narrative (capability, then boundary), so the
 absolute timestamps are each round-trip's real capture time, not one clock.
-Every payload is verbatim - see ../\_source/provenance.md for each slice's origin
+Every payload is verbatim - see ../\\_source/provenance.md for each slice's origin
 and the live captain-loop audit log for the untouched records.
 
 Blocks, in order:

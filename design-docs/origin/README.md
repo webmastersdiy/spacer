@@ -34,6 +34,7 @@ never override).
 | 13 | Operator-visibility TUI: the two-column console - petitioner-known vs never-known, fed by the disclosure record |
 | 14 | LN availability probing + autonomous channel management under `manage_lightning` |
 | 15 | Petitioner read freshness: snapshot-served balance/capacity reads (authority: the read-path freshness mitigation) |
+| 16 | Raspberry Pi tests with real bitcoin: what they have to show, in which order, with which rules for the money (results in `../findings/`) |
 
 ## Rule: AI-facing vs world-facing privacy
 

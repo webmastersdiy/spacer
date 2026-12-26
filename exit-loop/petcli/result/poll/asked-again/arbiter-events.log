@@ -1,0 +1,7 @@
+{"event":"gateway_start","payload":{"host":"127.0.0.1","port":63355},"ts":"2026-12-26T01:09:48Z"}
+{"event":"result_deposit","payload":{"created_at":1798247388.047004,"handle":"h_again","kind":"result"},"ts":"2026-12-26T01:09:48Z"}
+{"event":"request_received","payload":{"handle":"h_again","op":"poll"},"ts":"2026-12-26T01:09:48Z"}
+{"event":"result_poll_ok","payload":{"again":true,"handle":"h_again","kind":"result"},"ts":"2026-12-26T01:09:48Z"}
+{"event":"decision_allow","payload":{"op":"poll"},"ts":"2026-12-26T01:09:48Z"}
+{"event":"disclosure","payload":{"body":{"result":{"x":1},"status":"result"}},"ts":"2026-12-26T01:09:48Z"}
+{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0496,"work_s":0.0004},"ts":"2026-12-26T01:09:48Z"}

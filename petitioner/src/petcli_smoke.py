@@ -19,6 +19,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -159,7 +160,8 @@ def main():
     assert "Local-only" in out, out
 
     out = _capture_help(parser, ["result", "poll", "--help"])
-    assert "handle" in out, out
+    for outcome in ("handle", "sent", "funded", "defunded", "failed", "unknown", "not_yet"):
+        assert outcome in out, (outcome, out)
 
     out = _capture_help(parser, ["estimate", "window", "--help"])
     assert "upper-bound" in out, out
@@ -175,11 +177,11 @@ def main():
     # Default regime is the production-placeholder 24h.
     assert decoded["estimate_window_seconds"] == 86400.0, decoded
 
-    # Test-deployment regime gives the 30s upper bound (§10).
+    # Test-deployment regime gives a shorter upper bound (§10).
     os.environ["PETCLI_TEST_TIMING"] = "1"
     out = _capture_main(["estimate", "window"]).strip()
     decoded = json.loads(out)
-    assert decoded["estimate_window_seconds"] == 30.0, decoded
+    assert decoded["estimate_window_seconds"] == 120.0, decoded
     del os.environ["PETCLI_TEST_TIMING"]
 
     # Wire up an in-process echo HTTP server and exercise each
@@ -223,11 +225,20 @@ def main():
         assert decoded["recipient_token"] == "tok_X", decoded
         assert decoded["amount_sats"] == 1000, decoded
         assert "_petcli_estimate_window_s" in decoded, decoded
+        first = decoded["handle"]
+        assert re.fullmatch("[0-9a-f]{32}", first), decoded
         assert captured_requests[-1] == {
             "op": "manage_bitcoin",
             "recipient_token": "tok_X",
             "amount_sats": 1000,
+            "handle": first,
         }, captured_requests[-1]
+
+        # Every request has a handle of its own, unless it is to be the
+        # same request again.
+        again = ["submit", "manage-bitcoin", "--to-token", "tok_X", "--amount-sats", "1000"]
+        assert json.loads(_capture_main(again + common))["handle"] != first
+        assert json.loads(_capture_main(again + ["--handle", first] + common))["handle"] == first
 
         # Lightning send now lives under `advanced`; the wire op is
         # still manage_lightning (only the command path moved).
@@ -262,6 +273,7 @@ def main():
         assert captured_requests[-1] == {
             "op": "fund_ecash",
             "amount_sats": 5000,
+            "handle": decoded["handle"],
         }, captured_requests[-1]
 
         out = _capture_main(
@@ -294,6 +306,21 @@ def main():
         server.server_close()
         t.join(timeout=2)
 
+    # Nobody answers: the AI learns the handle all the same, for each of
+    # the four writes. A read has none.
+    for write in (
+        ["submit", "manage-bitcoin", "--to-token", "tok_X", "--amount-sats", "1000"],
+        ["advanced", "manage-lightning", "--to-token", "tok_Y", "--amount-msats", "1000"],
+        ["advanced", "ecash", "fund", "--amount-sats", "5000"],
+        ["advanced", "ecash", "defund", "--token", "cashuBsmokevector"],
+    ):
+        decoded = json.loads(_capture_main(write + common))
+        assert decoded["_petcli_transport_error"], decoded
+        assert re.fullmatch("[0-9a-f]{32}", decoded["_petcli_handle"]), decoded
+        decoded = json.loads(_capture_main(write + ["--handle", first] + common))
+        assert decoded["_petcli_handle"] == first, decoded
+    assert "_petcli_handle" not in json.loads(_capture_main(["query", "balance"] + common))
+
     # Local eCash wallet commands: petcli shells to the cashu CLI
     # (PETCLI_CASHU_BIN) and presents stdout/stderr verbatim under the
     # _petcli_local envelope. A fake binary covers the full argv ->
@@ -310,7 +337,7 @@ def main():
             """#!/bin/sh
 case "$1" in
   balance) printf 'Balance: 2500 sat\\n';;
-  send) printf 'cashuBfakesmokevector\\n';;
+  --yes) [ "$2 $3 $4" = "send -d 500" ] && printf 'cashuBfakesmokevector\\n';;
   receive) printf 'Received 1000 sat\\n';;
   info) printf 'Version: nutshell/fake\\n';;
   *) echo "unknown command: $1" >&2; exit 64;;

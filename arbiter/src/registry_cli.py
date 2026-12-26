@@ -52,8 +52,9 @@ def cmd_add(args):
     else:
         addr = args.address.strip()
     try:
+        audit.check_clock()  # the entry expires by it
         rid, token = registry.add(addr, expires_in_days=args.expires_in_days)
-    except registry.RegistryError as e:
+    except (registry.RegistryError, ValueError, OSError) as e:
         sys.stderr.write(f"refused: {e}\n")
         return 1
     sys.stdout.write(f"id={rid} token={token}\n")
@@ -65,7 +66,11 @@ def cmd_list(args):
     utilization summary. Operator-facing only; never crosses the
     privacy gateway. Real addresses ARE included for operator
     triage."""
-    rows = registry.list_entries()
+    try:
+        rows = registry.list_entries()
+    except registry.RegistryError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
     if not rows:
         sys.stdout.write("(empty)\n")
     for rid, token, fmt, real, created_at, expires_at, used, consumed_by in rows:
@@ -85,14 +90,10 @@ def cmd_list(args):
 
 
 def main(argv=None):
-    """argparse-based dispatcher. Configures the audit log and the
-    recipient registry YAML path from the process environment (or
-    defaults). The arbiter daemon and this CLI share the same audit
-    log (O_APPEND + fsync per line is concurrency-safe within
-    PIPE_BUF) and the same destinations.yaml (the rewrite path is
-    atomic via tempfile + rename, and the in-process consume path
-    serializes via a module lock; the residual operator-vs-CLI race
-    on hand-edits is human-slow and accepted)."""
+    """argparse-based dispatcher. Works next to a running arbiter:
+    both append whole lines to the audit log, and registry.py locks
+    destinations.yaml around every change."""
+    os.umask(0o077)  # real addresses, and the audit log
     audit.configure()
     registry.configure()
     p = argparse.ArgumentParser(
@@ -188,17 +189,20 @@ if __name__ == "__main__" and os.environ.get("REGISTRY_CLI_SMOKE") == "1":
     assert rc == 1, (rc, out, err)
     assert err.startswith("refused:"), err
 
-    # Mainnet refused (no-mainnet hard rule).
+    # An address of another network than SPACER_NETWORK (default signet).
     rc, out, err = run(
         ["add", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"]
     )
     assert rc == 1, (rc, out, err)
     assert err.startswith("refused:"), err
 
-    # --expires-in-days=0 still adds (already-expired entry); the
-    # operator might want a one-shot stub for testing.
-    rc, out, err = run(["add", addr, "--expires-in-days=0"])
-    assert rc == 0, (rc, out, err)
+    # A typo from a hand edit is named, with its line, by both commands.
+    healthy = tmp_yaml.read_text()
+    tmp_yaml.write_text(healthy.replace("used: false", "used:", 1))
+    for command in (["list"], ["add", addr]):
+        rc, out, err = run(command)
+        assert rc == 1 and "entry without a value for used" in err, (rc, out, err)
+    tmp_yaml.write_text(healthy)
 
     # Audit log captured both add and refusal events.
     with open(tmp_audit) as f:

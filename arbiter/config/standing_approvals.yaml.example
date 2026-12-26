@@ -6,10 +6,10 @@
 # recipient address registry (§4.7) resolves the destination - or,
 # for the eCash ops, after the allowance gate (design doc 07 §8;
 # their destination is structurally the pinned mint, so no registry
-# step applies). First matching rule wins; no match = the gateway
-# HITL-parks the call and refuses uniformly.
+# step applies). The first rule for the op and the destination
+# decides, with its limit; without one the gateway HITL-parks the
+# call and refuses uniformly.
 #
-# The arbiter ships this file empty (literally `approvals: []`).
 # Every state-changing call HITLs until you write a rule. That is
 # the design - the friction is the pedagogy. Build working knowledge
 # of what the AI is actually trying to do by reviewing each call in
@@ -25,13 +25,13 @@
 #                         eCash ops, the literal 'mint' (their
 #                         destination is structurally the pinned
 #                         mint, doc 07 §3)
-#     max_amount_sats:    optional inclusive upper bound (sats);
-#                         absence = any amount; for Lightning,
-#                         amount_msats is rounded up to sats before
-#                         this bound is checked; omit on
-#                         defund_ecash rules (defund carries no
-#                         gate-time amount, and an unknown amount
-#                         fails any bounded rule). Note fund_ecash
+#     max_amount_sats:    inclusive upper bound (sats) for one call,
+#                         a plain number: 50000, not 50,000. Write
+#                         'any' if you really mean no limit. For
+#                         Lightning, amount_msats is rounded up to
+#                         sats before this bound is checked. Leave
+#                         it out for defund_ecash: a defund does not
+#                         say its amount. Note fund_ecash
 #                         is ALSO capped by ecash_allowance_sats
 #                         (config/ecash.yaml), checked before this
 #                         file is consulted - a rule here cannot
@@ -39,6 +39,10 @@
 #     rationale:          optional free-text note for your own
 #                         future self - what you approved, when,
 #                         and why
+#
+# With a typo anywhere, the whole file approves nothing: the rule
+# with the typo could be the one that holds the others back. bin/check
+# and the audit log say what is wrong.
 #
 # Discipline:
 #   - Keep the file short. Long config = small surface of real human
@@ -49,8 +53,9 @@
 #     allows; reserve `any` for cases where you've already accepted
 #     that any registered destination is fair game (e.g., tiny LN
 #     test payments).
-#   - First match wins. If you stack rules, put the narrower ones
-#     above the broader ones.
+#   - Put the narrower rules above the broader ones. A request above
+#     the limit of the first rule that fits is not passed on to the
+#     next one.
 #
 # Edit at the directly-attached arbiter console (the same KVM used
 # to add entries to the recipient address registry). Changes are
@@ -61,9 +66,7 @@
 # Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md
 # §4.1, §6, §7 and GLOSSARY 'Standing approvals'.
 
-approvals: []
-
-# === Examples (uncomment and edit) ==================================
+# === Examples (uncomment and edit; `approvals:` only once) ==========
 #
 # Pre-approve small Lightning sends to one specific recipient:
 #
@@ -74,7 +77,7 @@ approvals: []
 #     rationale: Coffee shop, approved 2026-05-15 after 3 HITL reviews
 #
 # Mix a narrow Bitcoin rule with a broad LN test-payment allowance.
-# The narrow rule is listed first because first-match wins:
+# The narrow rule comes first, because the first one that fits decides:
 #
 # approvals:
 #   - op: manage_bitcoin
@@ -88,8 +91,8 @@ approvals: []
 #     rationale: Sub-1k-sat test payments to any registered dest
 #
 # eCash float maintenance (ecash mode only; doc 07 §3, §8). The fund
-# rule's bound rides under the allowance; the defund rule is
-# deliberately unbounded - defund only shrinks the float:
+# rule's bound rides under the allowance; the defund rule has no bound
+# - defund only shrinks the float:
 #
 # approvals:
 #   - op: fund_ecash

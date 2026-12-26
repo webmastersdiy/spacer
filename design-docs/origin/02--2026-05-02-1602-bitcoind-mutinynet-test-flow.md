@@ -28,7 +28,7 @@ All console `bitcoin-cli` calls go through the [btccli](../../GLOSSARY.md#btccli
 
 ## 3. bitcoin.conf
 
-`~/spacer/arbiter/bitcoin/bitcoin.conf`, `chmod 600`. The rpcpassword below is a throwaway already in version control - regenerate for any real use.
+`~/spacer/arbiter/bitcoin/bitcoin.conf`, `chmod 600`. No `rpcuser` / `rpcpassword`: bitcoind then writes a fresh cookie file into the datadir at every start, and `bitcoin-cli` with the same `-datadir` reads it, so there is no password to keep or to leak.
 
 ```ini
 chain=signet
@@ -47,8 +47,6 @@ signetblocktime=30
 rpcbind=127.0.0.1
 rpcallowip=127.0.0.1
 rpcport=38332
-rpcuser=spacer
-rpcpassword=c_FCI8alPRy2MvGVnIw3T5MD3OjPeI3E8tdkltFKDaA
 ```
 
 Config gotcha: the global knobs (`chain`, `prune`, `daemon`, `server`, `txindex`) must stay *above* `[signet]`, while the signet-specific knobs (`rpcbind`, `rpcport`, `addnode`, `signetchallenge`, `signetblocktime`, `dnsseed`) must stay *inside* it, or Bitcoin Core ignores them with a "only applied on signet network when in [signet] section" warning. `chain=signet` at top level locks out mainnet; RPC port `38332` is the signet default. Start with `bitcoind -datadir="$HOME/spacer/arbiter/bitcoin"` (daemonizes) and confirm with `getblockchaininfo` (`chain=signet`, `initialblockdownload=true`).
@@ -74,7 +72,7 @@ The production arbiter does not call `btccli` (that shell wrapper is for human c
 
 - builds an explicit argv list and runs it via `subprocess.run` with **no shell**, so AI-reachable string arguments cannot trigger shell-metacharacter expansion;
 - resolves binary + datadir from env (`BITCOIN_CLI_BIN`, `BITCOIN_DATADIR`, defaults matching §4) and caps every call at `BITCOIN_CLI_TIMEOUT_S` (default 30s), so a wedged daemon or IBD stall becomes a clean refusal rather than an indefinite block;
-- exposes exactly four RPCs: `getblockchaininfo`, `getbalance` (returns `Decimal` for satoshi precision), `sendtoaddress` (returns the txid; coin selection / signing / change / PSBT all stay inside bitcoind per [hide secrets](../../GLOSSARY.md#hide-secrets)), and `gettransaction` (with a txid shape check before exec);
+- makes seven calls and no others, so the node can allow the arbiter just those (`arbiter/ops/README.md`): `getblockchaininfo`, `getnetworkinfo`, `getbalance`, `estimatesmartfee`, and for a payment `send` (makes and signs it, sends nothing), `testmempoolaccept` (its fee) and `sendrawtransaction`. Coin selection, change and signing stay inside bitcoind per [hide secrets](../../GLOSSARY.md#hide-secrets);
 - raises a single `BitcoinError` on any failure (non-zero exit, timeout, missing binary, malformed JSON); the dispatch layer audit-logs the cause and returns the uniform refusal, so the error string never crosses the privacy gateway.
 
 The arbiter <-> bitcoind link is on the trusted side of the boundary, so the wrapper applies no anti-timing mitigation - [action delay](../../GLOSSARY.md#action-delay) / [result delay](../../GLOSSARY.md#result-delay) and the gateway's latency normalization cover it from the petitioner side (arch §4.2). The module's `__main__` exercises the full stack against a fake `bitcoin-cli`; live bitcoind coverage is deferred to the end-to-end validation.
@@ -94,7 +92,7 @@ Sync was still in progress at handoff (~8.6k of ~3.07M blocks; ~1500 blocks/s at
 
 ## 9. Reproducible vs not
 
-Everything through §3 is scriptable with no interactive steps except the rpcpassword (regenerate). The pending on-chain flow's only manual step is the browser faucet funding. Addresses / txids differ every run; sync time depends on peer throughput and the tip height at run time.
+Everything through §3 is scriptable with no interactive steps. The pending on-chain flow's only manual step is the browser faucet funding. Addresses / txids differ every run; sync time depends on peer throughput and the tip height at run time.
 
 **Pointers:** LND companion `00--2026-05-02-1600-lnd-mutinynet-test-flow.md`; leak map `03--2026-05-02-1603-bitcoind-privacy-and-timing-leaks.md`; arbiter client `arbiter/src/bitcoin.py` (§6); releases `github.com/benthecarman/bitcoin/releases`; faucet / esplora `faucet.mutinynet.com` / `mutinynet.com`; RPC reference `developer.bitcoin.org/reference/rpc/`.
 

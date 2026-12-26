@@ -20,7 +20,7 @@ Subcommands:
 Unlike test-harness/scripts/exit_loop_runner.py (in-process arbiter,
 forced drains, fakes by default), this runner submits through petcli
 over HTTP to a real arbiter process and waits out the real test-mode
-action/result windows. The 10-minute result poll floor is respected by
+action/result windows. The result poll floor is respected by
 polling each handle exactly ONCE, after the operator-side audit log
 shows its result_deposit - the operator may watch arbiter state; the
 petitioner still only ever polls.
@@ -66,12 +66,17 @@ LOSS_BOUND = 900        # sats; per-cycle conservation alarm threshold
 sys.path.insert(0, str(REPO / "arbiter" / "src"))
 from executor import (  # noqa: E402
     _melt_fee_reserve,
-    _melt_settled,
     _parse_mint_quote,
     _parse_token,
 )
 
 _BALANCE_RE = re.compile(r"Balance:\s*(\d+)\s*sat", re.IGNORECASE)
+
+
+def _melt_settled(stdout):
+    """True iff the wallet says that a melt was paid; it exits 0 for a
+    pending one, too."""
+    return bool(re.search(r"invoice paid|preimage", stdout or "", re.IGNORECASE))
 
 
 class StepError(Exception):
@@ -101,6 +106,14 @@ def paths():
     }
 
 
+def node_address():
+    """host:port of the test node. It is private, so it is not in this file."""
+    address = os.environ.get("LNCLI_RPCSERVER")
+    if not address:
+        sys.exit("set LNCLI_RPCSERVER to the host:port of the test node")
+    return address
+
+
 def arbiter_env():
     p = paths()
     return {
@@ -117,10 +130,10 @@ def arbiter_env():
         "CASHU_DIR": str(p["arb_wallet"]),
         "CASHU_TIMEOUT_S": "120",
         "LNCLI_BIN": str(RUNTIME / "bin" / "lncli"),
-        "LNCLI_RPCSERVER": "first-test.u.voltageapp.io:10009",
+        "LNCLI_RPCSERVER": node_address(),
         "LNCLI_TLSCERT": str(RUNTIME / "lnd" / "tls.cert"),
         "LNCLI_MACAROON": str(RUNTIME / "lnd" / "admin.macaroon"),
-        "LNCLI_NETWORK": "signet",
+        "SPACER_NETWORK": "signet",
         "LNCLI_TIMEOUT_S": "120",
     }
 
@@ -167,10 +180,10 @@ def lncli(*args):
 
 
 def arb_cashu(*args):
-    """Operator-side cashu against the ARBITER wallet dir."""
+    """Operator-side cashu against the arbiter's own wallet (ecash.py)."""
     e = arbiter_env()
     p = _run([e["CASHU_BIN"], f"--host={MINT}", *args],
-             env_extra={"CASHU_DIR": e["CASHU_DIR"]}, timeout=180)
+             env_extra={"CASHU_DIR": e["CASHU_DIR"] + "/own"}, timeout=180)
     if p.returncode != 0:
         raise StepError(f"cashu {args[:2]} rc={p.returncode}: {p.stderr[-300:]}")
     return p.stdout
@@ -423,10 +436,6 @@ def submit_and_result(watch, args, desc, result_timeout=330):
     log(f"  {desc}: handle={handle} (estimate {resp.get('_petcli_estimate_window_s')}s)")
     watch.wait_for(ev("result_deposit", handle=handle), result_timeout,
                    f"result_deposit for {desc}")
-    # --handle=<value>, not --handle <value>: a result handle is
-    # secrets.token_urlsafe, which can begin with '-'; passed as a
-    # separate argv token argparse would read it as a flag (seen live in
-    # sequence B). The =form binds it as the value regardless.
     poll = petcli("result", "poll", f"--handle={handle}")
     if poll.get("status") != "result":
         raise StepError(f"{desc}: poll after deposit not result: {poll}")
@@ -434,12 +443,20 @@ def submit_and_result(watch, args, desc, result_timeout=330):
 
 
 def expect_refused(resp, desc):
-    # Leading-underscore keys are petitioner-side annotations (petcli
-    # stamps _petcli_estimate_window_s on every submit, refusals
-    # included); only the arbiter-sent body must be the uniform shape.
-    core = {k: v for k, v in resp.items() if not k.startswith("_")}
-    if core != {"status": "refused"}:
+    if resp != {"status": "refused"}:
         raise StepError(f"{desc}: expected uniform refusal, got {resp}")
+
+
+def expect_failed(watch, args, desc, event):
+    """A write that a gate refuses is acknowledged like any other, and the
+    petitioner learns "failed" later. Which gate it was is in the audit
+    log only."""
+    _, result = submit_and_result(watch, args, desc)
+    if result != {"status": "failed"}:
+        raise StepError(f"{desc}: expected failed, got {result}")
+    if not watch.find(ev(event)):
+        raise StepError(f"{desc}: no {event} in the audit log")
+    watch.mark()
 
 
 def tui_acknowledged():
@@ -480,7 +497,7 @@ def cmd_cycle():
     # --- S0 reads ----------------------------------------------------
     watch.mark()
     est = petcli("estimate", "window")
-    if est.get("estimate_window_seconds") != 30.0:
+    if est.get("estimate_window_seconds") != 120.0:
         raise StepError(f"estimate window unexpected: {est}")
     qb = petcli("query", "balance")
     if qb.get("status") != "ok" or not isinstance(qb.get("balance_sats"), int):
@@ -592,11 +609,12 @@ def cmd_cycle():
         "defund_ecash")
     if res4 != {"status": "defunded", "amount_sats": AMOUNT_FUND}:
         raise StepError(f"defund result unexpected: {res4}")
-    ledger = watch.find(ev("ecash_ledger_defund"))
-    outstanding = (ledger or {}).get("payload", {}).get(
-        "outstanding_after_sats")
-    if outstanding != 0:
-        raise StepError(f"outstanding after defund != 0: {outstanding}")
+    # The petitioner's part ends with the claim, and the sats reach the
+    # node a little later. Fees and the melt reserve stay counted as
+    # outstanding, so the allowance goes up by as much.
+    ledger = watch.wait_for(ev("ecash_ledger_defund"), 60, "the sats to come back")
+    outstanding = ledger["payload"]["outstanding_after_sats"]
+    paths()["allowance"].write_text(f"ecash_allowance_sats: {ALLOWANCE + outstanding}\n")
     pet_end = pet_wallet_balance()
     if pet_end != pet0:
         raise StepError(f"pet wallet not drained: {pet0} -> {pet_end}")
@@ -617,39 +635,33 @@ def cmd_cycle():
     # Off-ladder amount refuses at the denomination gate (doc 12 G2),
     # ahead of the registry (manage_bitcoin) and the allowance (fund) -
     # even a well-formed token never gets looked up.
-    expect_refused(petcli("submit", "manage-bitcoin", "--to-token", "ABCDE4",
-                          "--amount-sats", str(OFF_LADDER)), "off-ladder manage_bitcoin")
-    watch.wait_for(ev("decision_refuse_denomination", op="manage_bitcoin"), 10,
-                   "denomination refusal (btc)")
-    expect_refused(petcli("advanced", "ecash", "fund", "--amount-sats",
-                          str(OFF_LADDER)), "off-ladder fund")
-    watch.wait_for(ev("decision_refuse_denomination", op="fund_ecash"), 10,
-                   "denomination refusal (fund)")
+    expect_failed(watch, ["submit", "manage-bitcoin", "--to-token", "ABCDE4",
+                          "--amount-sats", str(OFF_LADDER)],
+                  "off-ladder manage_bitcoin", "decision_refuse_denomination")
+    expect_failed(watch, ["advanced", "ecash", "fund", "--amount-sats", str(OFF_LADDER)],
+                  "off-ladder fund", "decision_refuse_denomination")
     # Reused (consumed) token: on-ladder amount so it passes the
     # denomination gate and reaches the registry, which refuses it used.
-    expect_refused(petcli("submit", "manage-bitcoin", "--to-token", tok_btc,
-                          "--amount-sats", "2000"), "reused token")
-    watch.wait_for(ev("decision_refuse_registry"), 10, "used-token refusal")
-    expect_refused(petcli("submit", "manage-bitcoin", "--to-token", "ZZZZZ0",
-                          "--amount-sats", "2000"), "bad checksum")
+    expect_failed(watch, ["submit", "manage-bitcoin", "--to-token", tok_btc,
+                          "--amount-sats", "2000"], "reused token", "decision_refuse_registry")
+    expect_failed(watch, ["submit", "manage-bitcoin", "--to-token", "ZZZZZ0",
+                          "--amount-sats", "2000"], "bad checksum", "decision_refuse_registry")
     # On-ladder amount over the allowance headroom -> allowance refusal.
-    expect_refused(petcli("advanced", "ecash", "fund", "--amount-sats",
-                          "5000"), "over allowance")
-    watch.wait_for(ev("decision_refuse_allowance"), 10, "allowance refusal")
+    expect_failed(watch, ["advanced", "ecash", "fund", "--amount-sats", "5000"],
+                  "over allowance", "decision_refuse_allowance")
     # On-ladder amount within allowance but over the fund standing bound
     # (1024) -> HITL park.
-    expect_refused(petcli("advanced", "ecash", "fund", "--amount-sats",
-                          "2000"), "fund past standing bound")
+    expect_failed(watch, ["advanced", "ecash", "fund", "--amount-sats", "2000"],
+                  "fund past standing bound", "decision_defer_hitl")
     quote2_out = arb_cashu("invoice", 2000, "--no-check")
     bolt11_hitl, _q2 = _parse_mint_quote(quote2_out)
     tok_hitl = registry_add(bolt11_hitl)
-    expect_refused(petcli("advanced", "manage-lightning", "--to-token",
-                          tok_hitl, "--amount-msats", "2000000"),
-                   "manage_lightning past standing bound")
-    watch.wait_for(ev("decision_defer_hitl", op="manage_lightning"), 10,
-                   "HITL park")
-    expect_refused(raw_post(json.dumps({"op": "unknown_probe_op"}).encode()),
-                   "unknown op")
+    expect_failed(watch, ["advanced", "manage-lightning", "--to-token", tok_hitl,
+                          "--amount-msats", "2000000"],
+                  "manage_lightning past standing bound", "decision_defer_hitl")
+    unknown = raw_post(json.dumps({"op": "unknown_probe_op"}).encode())
+    if unknown.get("status") != "received":
+        raise StepError(f"unknown op: {unknown}")
     watch.wait_for(ev("decision_defer_hitl", op="unknown_probe_op"), 10,
                    "unknown-op HITL park")
     expect_refused(raw_post(b"this is not json"), "malformed body")
@@ -663,19 +675,20 @@ def cmd_cycle():
         raise StepError(f"unknown-handle poll: {nz}")
     watch.wait_for(ev("result_poll_unknown", handle=ghost), 10,
                    "unknown-handle audit")
-    th = petcli("result", "poll", f"--handle={h1}")
+    th = petcli("result", "poll", f"--handle={ghost}")
     if th != {"status": "not_yet"}:
         raise StepError(f"floor-throttled poll: {th}")
-    watch.wait_for(ev("result_poll_throttled", handle=h1), 10,
+    watch.wait_for(ev("result_poll_throttled", handle=ghost), 10,
                    "throttled audit")
-    aged = [h for h in st["handles"] if t_start - h["ts"] > 660]
+    # Past the poll floor and within a day the same result comes again.
+    aged = [h for h in st["handles"] if 660 < t_start - h["ts"] < 80000]
     if aged:
         ac = petcli("result", "poll", f"--handle={aged[-1]['h']}")
-        if ac != {"status": "not_yet"}:
-            raise StepError(f"aged consumed poll: {ac}")
-        watch.wait_for(ev("result_poll_already_consumed",
-                          handle=aged[-1]["h"]), 10, "already-consumed audit")
-        log("  aged-handle already_consumed path exercised")
+        if ac.get("status") != "result":
+            raise StepError(f"asking again for an aged handle: {ac}")
+        watch.wait_for(ev("result_poll_ok", handle=aged[-1]["h"], again=True),
+                       10, "asked-again audit")
+        log("  aged handle fetched again")
     tui_capture(cdir, "s7-negatives",
                 ["decision_refuse_denomination", "decision_refuse_registry",
                  "decision_refuse_allowance", "decision_defer_hitl",

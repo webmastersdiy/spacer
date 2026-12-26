@@ -24,7 +24,7 @@ The adversary is the AI client itself; see [AI-facing privacy](../../GLOSSARY.md
 **What makes bitcoind distinct from LND (the non-obvious bits):**
 
 - **Wallet metadata is uniquely toxic.** One leaked [xpub](../../GLOSSARY.md#xpub--descriptor) deanonymizes an account's entire receive + change chain, past and future, in one call. `listdescriptors` on a fresh wallet returned 8 of them. Highest-severity single-call leak in the surface.
-- **`getpeerinfo` leaks our public IP to the AI** - `addrlocal: "73.93.99.82"` in every peer row (LAN `addrbind: 192.168.50.12`). Deny or redact.
+- **`getpeerinfo` leaks our public IP to the AI** - `addrlocal` in every peer row (and the LAN address in `addrbind`). Deny or redact.
 - **`getnetworkinfo` leaks Tor state** - `onion: reachable=false, proxy=""` tells the AI we are on clearnet, so it can reason about which P2P-layer mitigations we lack.
 
 Out of scope: the bitcoind host OS / disk operator; Bitcoin P2P peers (world-facing); the LND operator (doc 01); OS or hypervisor compromise; physical access.
@@ -41,7 +41,7 @@ Severity: **HIGH** = full identifier, key material, or balance reveal; **MED** =
 |---|---|---|---|
 | `getblockchaininfo` | chain, height, headers, `verificationprogress`, `initialblockdownload`, pruneheight, `size_on_disk`, best hash | MED | surface height + confirmations; strip `size_on_disk` / `pruneheight` (prune window); redact `warnings` (may carry paths) |
 | `getnetworkinfo` | `subversion`, services bitmap, reachability, proxy settings, relay fee, `localaddresses` | MED | surface only `relayfee` + connected-network booleans; strip `subversion`, proxy settings (Tor state), `localaddresses` |
-| `getpeerinfo` | remote IP, `addrlocal` (our public IP), `addrbind` (LAN IP), `subver`, byte counts, permissions, conn time | **HIGH** | never surface raw; count only. Confirmed `addrlocal=73.93.99.82`, `addrbind=192.168.50.12` |
+| `getpeerinfo` | remote IP, `addrlocal` (our public IP), `addrbind` (LAN IP), `subver`, byte counts, permissions, conn time | **HIGH** | never surface raw; count only. Both confirmed in the 2026-05-02 run |
 | `getconnectioncount` | peer count | LOW | safe |
 | `uptime` | seconds since start | LOW | reveals restart history; surface with care or strip |
 | `getnodeaddresses N` | addrman entries (peer IPs/ports) | MED | default deny (peer-discovery state) |
@@ -87,15 +87,15 @@ Severity: **HIGH** = full identifier, key material, or balance reveal; **MED** =
 | `decoderawtransaction` | decoded inputs/outputs/amounts/addresses | LOW | safe (AI supplied the hex); use internally to audit before signing |
 | `decodescript` | script type, address forms, asm | LOW | safe |
 | `getdescriptorinfo` | checksum, `isrange`, `issolvable`, `hasprivatekeys` | LOW/MED | expose for operator-supplied descriptors; deny for AI-supplied (`hasprivatekeys` confirms key material) |
-| `walletcreatefundedpsbt` / `walletprocesspsbt` / `signrawtransactionwithwallet` | [PSBT](../../GLOSSARY.md#psbt) / signed tx | **HIGH** | not on the live path - the arbiter sends via the `sendtoaddress` black box (§3.6), so no PSBT contents ever leave bitcoind |
+| `walletcreatefundedpsbt` / `walletprocesspsbt` / `signrawtransactionwithwallet` | [PSBT](../../GLOSSARY.md#psbt) / signed tx | **HIGH** | not on the live path: the wallet's `send` does all of it in one call (§3.6), and no PSBT ever leaves bitcoind |
 | `estimatesmartfee <target>` | feerate or error | MED | safe to return the feerate; the error-vs-result path reveals IBD state (§4.2) |
 
 ### 3.6 Tx broadcast
 
 | RPC | What it returns | Sev | Mitigation |
 |---|---|---|---|
-| `sendtoaddress` / `sendmany` / `send` / `sendall` | txid only (bitcoind does coin selection, change derivation, signing, broadcast internally) | **HIGH** | the live write path: a black box. The arbiter validates destination (via the [recipient address registry](../../GLOSSARY.md#recipient-address-registry)) and amount; it never sees the change address, and no PSBT leaves bitcoind. Irreversible once called |
-| `sendrawtransaction` | txid (immediately hits the P2P network) | **HIGH** | not on the live path; if exposed, gate through the registry as above |
+| `send` with `add_to_wallet=false`, then `sendrawtransaction` | the signed transaction: our coins, our change address, the txid | **HIGH** | the live write path, in two steps because the wallet picks its coins at random: only a finished transaction has a certain fee, and only a known txid can be looked up after a power cut. The arbiter validates destination (via the [recipient address registry](../../GLOSSARY.md#recipient-address-registry)), amount and fee. The transaction itself stays in the executor's memory and is not even logged. Irreversible once sent |
+| `sendtoaddress` / `sendmany` / `sendall` | txid only | **HIGH** | not on the live path: a black box whose fee is known only afterwards, and an unanswered call cannot be repeated without the risk of paying twice |
 | `bumpfee` / `psbtbumpfee` | RBF replacement tx/PSBT | **HIGH** | operator-approval gate; reveals a prior stuck tx exists |
 
 ### 3.7 Tx history
@@ -150,7 +150,7 @@ Both need active filtering, but the policies differ in kind, not just degree.
 | Key material | xpubs (`getaddressinfo` / `listdescriptors`), xprvs, WIF (`dumpprivkey`) | preimages (`listpayments`), macaroons |
 | AI-visible topology | peer IPs (`getpeerinfo`); no channel graph | full channel graph (`listchannels`), node pubkey + peer IPs (`listpeers`) |
 | IP leak to AI | `getpeerinfo.addrlocal` = our public IP in every row | `listpeers` peer IPs; `connect` logs our IP against a target |
-| Irreversibility | `sendtoaddress` broadcast is permanent and immediate | LN payment can fail via HTLC timeout; close has a cooperative window |
+| Irreversibility | a broadcast is permanent and immediate | LN payment can fail via HTLC timeout; close has a cooperative window |
 | Policy weight | wallet/UTXO: coin selection, xpub lockdown | channel/route: channel policy, routing, pathfinding-score lockdown |
 
 bitcoind is more dangerous on the wallet / key-derivation side (one `getaddressinfo` or `listdescriptors` ends wallet privacy permanently); LND on the topology / payment-correlation side (`listchannels` maps every LN relationship).
@@ -165,6 +165,6 @@ bitcoind is more dangerous on the wallet / key-derivation side (one `getaddressi
 
 ## 8. Reconciliation status
 
-**2026-05-24, updated 2026-06-12**, reconciled against `arbiter/src/bitcoin.py`, `gateway.py`, and `scale.py` (triggering commits a12b1c8 "allowlist deleted, registry IS the destination gate", 99bcc49 "standing approvals as the WHAT gate", and 9081f46 "onchain (Bitcoin-first) default mode"). The findings are folded into the body above: the allowlist->registry rename is complete; §3.4 and §5 use scale cloaking for wallet/channel totals (not banding); §3.5/§3.6 reflect the `sendtoaddress` black box rather than a PSBT round-trip, and drop the change-address validation the arbiter never performs; §5 names standing approvals as the WHAT gate beside the registry's WHO gate (wired, both branches exit-loop-validated); §3's lead note marks the per-RPC table as forward-looking policy beyond the live mode-dependent op surface; §1 records the arbiter <-> bitcoind link as intentionally un-mitigated locally; and the 2026-06-12 pass marks bitcoind as the primary surface, with `query_balance` served from the bitcoind wallet (`getbalance()` scaled to integer sats, then scale-cloaked) and the LN ops extension-gated per doc 05 §2.2. None of this changed the threat model (§2-§4) or the mitigation catalogue (§5).
+**2026-05-24, updated 2026-06-12**, reconciled against `arbiter/src/bitcoin.py`, `gateway.py`, and `scale.py` (triggering commits a12b1c8 "allowlist deleted, registry IS the destination gate", 99bcc49 "standing approvals as the WHAT gate", and 9081f46 "onchain (Bitcoin-first) default mode"). The findings are folded into the body above: the allowlist->registry rename is complete; §3.4 and §5 use scale cloaking for wallet/channel totals (not banding); §3.5/§3.6 reflect a send inside the wallet rather than a PSBT round-trip, and drop the change-address validation the arbiter never performs; §5 names standing approvals as the WHAT gate beside the registry's WHO gate (wired, both branches exit-loop-validated); §3's lead note marks the per-RPC table as forward-looking policy beyond the live mode-dependent op surface; §1 records the arbiter <-> bitcoind link as intentionally un-mitigated locally; and the 2026-06-12 pass marks bitcoind as the primary surface, with `query_balance` served from the bitcoind wallet (`getbalance()` scaled to integer sats, then scale-cloaked) and the LN ops extension-gated per doc 05 §2.2. None of this changed the threat model (§2-§4) or the mitigation catalogue (§5).
 
 The 2026-06-12 eCash-build pass (sp-2hwco4.2, reconciled in doc 07 §11) left this surface untouched: onchain stays primary, its exit-loop artifacts stayed byte-identical modulo timestamps/ports, and `arbiter/src/ecash.py` joins `lnd.py` in the never-imported set for onchain deployments (asserted by the no-ecash-import gate). The §3 lead note now counts the eCash writes among the extension-gated ops an onchain arbiter refuses.

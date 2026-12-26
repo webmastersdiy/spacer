@@ -1,7 +1,7 @@
-{"event":"gateway_start","payload":{"host":"127.0.0.1","port":59127},"ts":"2026-07-23T15:38:26Z"}
-{"event":"request_received","payload":{"amount_msats":1000000,"op":"manage_lightning","recipient_token":"D7417C"},"ts":"2026-07-23T15:38:26Z"}
-{"event":"registry_lookup_ok","payload":{"id":1,"token":"D7417C"},"ts":"2026-07-23T15:38:26Z"}
-{"event":"decision_defer_hitl","payload":{"op":"manage_lightning","reason":"no_standing_approval"},"ts":"2026-07-23T15:38:26Z"}
-{"event":"decision_defer_rejection","payload":{"handle":"wdIxsbF5yibJF6uNYJjJ_w","hold_s":2.321,"op":"manage_lightning","ready_at":1784821108.754},"ts":"2026-07-23T15:38:26Z"}
-{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0473,"work_s":0.0027},"ts":"2026-07-23T15:38:26Z"}
-{"event":"disclosure","payload":{"body":{"handle":"wdIxsbF5yibJF6uNYJjJ_w","status":"received"}},"ts":"2026-07-23T15:38:26Z"}
+{"event":"gateway_start","payload":{"host":"127.0.0.1","port":63761},"ts":"2026-12-26T01:10:02Z"}
+{"event":"request_received","payload":{"amount_msats":1000000,"handle":"f94b430a185f000aca4b68bc87850e33","op":"manage_lightning","recipient_token":"ZHZ3W3"},"ts":"2026-12-26T01:10:02Z"}
+{"event":"registry_lookup_ok","payload":{"id":1,"token":"ZHZ3W3"},"ts":"2026-12-26T01:10:02Z"}
+{"event":"decision_defer_hitl","payload":{"op":"manage_lightning","reason":"no_standing_approval"},"ts":"2026-12-26T01:10:02Z"}
+{"event":"decision_defer_rejection","payload":{"handle":"f94b430a185f000aca4b68bc87850e33","hold_s":16.614,"op":"manage_lightning","ready_at":1798247419.41},"ts":"2026-12-26T01:10:02Z"}
+{"event":"disclosure","payload":{"body":{"handle":"f94b430a185f000aca4b68bc87850e33","status":"received"}},"ts":"2026-12-26T01:10:02Z"}
+{"event":"latency_normalized","payload":{"floor_s":0.05,"held_s":0.0494,"work_s":0.0006},"ts":"2026-12-26T01:10:02Z"}

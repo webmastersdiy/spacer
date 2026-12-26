@@ -4,59 +4,41 @@ Build-time mint contract test: pins the cashu (nutshell) CLI surface
 the arbiter's eCash rail depends on (design doc 10 §3; implementation
 companion §2).
 
-Two silent-failure surfaces motivate this gate:
+The silent failure that motivates this gate is DLEQ verification at
+receive. The wallet must reject a proof whose NUT-12 DLEQ is present
+but wrong (doc 07 §2). A regression that silently disables
+verification produces no error anywhere: the counterfeit proof is
+simply accepted. So it fails THE BUILD here, loudly.
 
-- M1, melt settlement. The defund handler decides "really defunded"
-  by parsing `cashu pay` stdout for the "Invoice paid"/preimage line
-  (executor._melt_settled), because a merely-pending melt EXITS 0
-  (the pending-exit-0 trap, doc 08 findings §1.2). If a CLI upgrade
-  rewords that line, nothing errors at runtime: settled melts start
-  reading as not-settled, or - worse - pending output starts
-  matching and a stuck melt reports a false "defunded".
-- M2, DLEQ verification at receive. The wallet must reject a proof
-  whose NUT-12 DLEQ is present but wrong (doc 07 §2). A regression
-  that silently disables verification produces no error anywhere:
-  the counterfeit proof is simply accepted.
-
-Both therefore fail THE BUILD here, loudly, instead of M1/M2 failing
-silently at runtime.
+Whether a melt was really paid is not part of the contract: the
+arbiter asks its own Lightning node (executor._count_arrivals), because
+`cashu pay` exits 0 for a payment that is only pending.
 
 What runs:
 
-1. Parser fixtures (always; stdlib + arbiter modules only): the
-   arbiter's own executor._melt_settled is asserted against recorded
-   nutshell-0.18.1 `cashu pay` shapes - the live mint's settled form
-   (preimage revealed, doc 08 findings), the FakeWallet backend's
-   settled form, and the pending form. This layer gates parser edits
-   even on checkouts without the CLI installed.
-2. Version pin (when the CLI is present): `cashu info` must report
-   exactly the version pinned in config/cashu-pin.yaml, so an
-   unreviewed CLI upgrade cannot land green; a bump is forced
-   through a reviewed pin change, which re-runs this test against
-   the new CLI. `info` prints wallet-local state without contacting
-   any mint (verified against 0.18.1), so the gate needs no mint.
-3. Live CLI contract (when the CLI is present): an ephemeral local
-   nutshell mint (FakeWallet backend, loopback only, all state under
-   a temp dir) is driven through the arbiter's own ecash.py wrapper,
-   so the exact argv/env construction the arbiter uses is what gets
-   exercised:
-     - fund leg: the mint-quote stdout parses
-       (executor._parse_mint_quote) and issuance completes;
-     - settled melt: with the backend settling instantly, pay output
-       must read settled (executor._melt_settled is True);
-     - pending melt: the mint restarts in a pending-forever backend
-       config; `cashu pay` exits 0 and its output must NOT read
-       settled - the trap, asserted against the real CLI;
-     - DLEQ: `cashu send -y -d` must embed DLEQ on every proof (the
+1. Version pin: `cashu info` must report exactly the version pinned
+   in config/cashu-pin.yaml, so an unreviewed CLI upgrade cannot land
+   green; a bump is forced through a reviewed pin change, which
+   re-runs this test against the new CLI. `info` prints wallet-local
+   state and does not need the mint, so the gate needs none.
+2. Live CLI contract, against an ephemeral local nutshell mint
+   (FakeWallet backend, loopback only, all state under a temp dir):
+     - round trip: 10,000 sat to the petitioner and 5,000 back, by the
+       executor's own functions and by petcli's own receive and send.
+       Only our Lightning node is a stand-in;
+     - a mint that is down is noticed, and a spent token is refused in
+       a way that the arbiter understands: only then it may tell the
+       petitioner that nothing was claimed;
+     - recover_ecash.py gets the coins of a funding back, in whatever
+       step a power cut stopped it, and those of a defund;
+     - DLEQ: `cashu send -d` must embed DLEQ on every proof (the
        wallet SKIPS verification for proofs without DLEQ, NUT-12
        optionality, so a token that silently lost its DLEQ fields
        would make this whole check vacuous); a copy with every DLEQ
        challenge scalar bit-flipped must be REJECTED at receive with
        a DLEQ-naming error and no balance credit, and the intact
        original must then be accepted, proving the rejection was the
-       DLEQ check and not general breakage;
-     - decode: the executor's offline mint-pin + value parse
-       (executor._decode_and_pin) holds against real decode output.
+       DLEQ check and not general breakage.
 
 The ephemeral mint is TEST SCAFFOLDING, not part of the contract:
 the wallet CLI under test talks to it over loopback HTTP exactly as
@@ -69,14 +51,15 @@ Environment:
 - CASHU_BIN: the pinned CLI to test. Default: the arbiter's deployed
   binary, via ecash.py's own resolution, so the gate tests what the
   arbiter would actually run.
-- Missing CLI: layers 2-3 SKIP (exit 0) so hermetic checkouts stay
-  green on layer 1 alone. An eCash deployment build sets
-  MINT_CONTRACT_REQUIRE_CLI=1 to make absence a build failure.
-- MINT_CONTRACT_PYTHON: interpreter of the python env nutshell is
-  installed in (needed for the ephemeral mint and token surgery).
-  Default: derived from the CLI entry script's shebang - a pip
-  console script carries its venv's absolute interpreter there - and
-  the script re-execs itself under it.
+- Missing CLI: nothing can be tested. The script says SKIP and exits
+  with 77, so that nobody takes it for a pass. An eCash deployment
+  build sets MINT_CONTRACT_REQUIRE_CLI=1 to make absence a failure.
+- MINT_CONTRACT_PYTHON: interpreter of a python env that can also run
+  a mint (needed for the ephemeral mint and token surgery). The
+  arbiter's own env cannot: ops/cashu-requirements.txt installs what
+  the wallet needs and no more. Default: derived from the CLI entry
+  script's shebang - a pip console script carries its venv's absolute
+  interpreter there - and the script re-execs itself under it.
 
 Wired into the arbiter build as a gate in
 test-harness/scripts/exit_loop_runner.py (the suite every change
@@ -91,10 +74,14 @@ token corruption. On failure the temp workdir is kept and its path
 printed, mirroring the exit-loop convention of leaving failure
 artifacts for a non-AI reviewer.
 """
+import base64
+import contextlib
+import json
 import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -107,10 +94,17 @@ ARBITER_SRC = REPO_ROOT / "arbiter" / "src"
 PIN_PATH = REPO_ROOT / "arbiter" / "config" / "cashu-pin.yaml"
 _PIN_KEY = "cashu_pin_version"
 _REEXEC_MARKER = "MINT_CONTRACT_REEXECED"
+# Exit code of a run that could not test anything.
+SKIPPED = 77
 
 sys.path.insert(0, str(ARBITER_SRC))
+import audit  # noqa: E402
 import ecash  # noqa: E402
 import executor  # noqa: E402
+import lnd  # noqa: E402
+import recover_ecash  # noqa: E402
+import state  # noqa: E402
+import timing  # noqa: E402
 
 
 class ContractFailure(Exception):
@@ -121,40 +115,28 @@ class ContractFailure(Exception):
     build, with different messages."""
 
 
-# Recorded nutshell 0.18.1 `cashu pay` stdout shapes. The settled
-# forms are the live pinned mint's (a preimage is revealed only on
-# settlement; doc 08 findings §1.2, sp-uwa0v0) and the FakeWallet
-# backend's (no preimage to reveal, still "Invoice paid"; recorded
-# against this test's own ephemeral mint at sp-xha). The pending form
-# is the exit-0 trap's output. These are the M1 contract frozen at
-# the pin; the live layer re-derives them from the actual CLI.
-_SETTLED_SHAPES = [
-    "Paying Lightning invoice ... Invoice paid. (Preimage:"
-    " 8d7f3b1a9c2e4d6f) (fee 3 sat).\n",
-    "Balance: 5000 sat\nPaying Lightning invoice ... Invoice paid."
-    " Mint did not provide a preimage.\nBalance: 3999 sat\n",
-]
-_PENDING_SHAPES = [
-    "Balance: 3999 sat\nPaying Lightning invoice ... Invoice pending."
-    "\nBalance: 2989 sat\n",
-]
-
-# Deterministic mint identity across the settled -> pending restart:
-# same private key + same mint database = same keysets, so proofs
-# issued under the settled config stay spendable under the pending
-# one. Test-only key material for a loopback FakeWallet mint; nothing
-# real is derived from it.
+# Test-only key material for a loopback FakeWallet mint; nothing real
+# is derived from it.
 _MINT_KEY = "spacer-mint-contract-test-fixed-key"
 
-# The ephemeral mint launcher. The strategy alias is scaffolding for
-# a nutshell-0.18.1 / newer-`limits` incompatibility: 0.18.1 requests
-# the "fixed-window-elastic-expiry" rate-limit strategy, which recent
-# `limits` releases removed, so the mint app cannot even start
-# without the alias. Rate limiting is irrelevant to the contract
-# (loopback, one wallet); the wallet CLI under test is untouched. The
-# setdefault is a no-op on environments where the strategy exists.
+# The ephemeral mint launcher. Two things stand in the way of starting
+# a mint, and neither matters for the contract (loopback, one wallet);
+# the wallet CLI under test is untouched:
+# - The mint requests the "fixed-window-elastic-expiry" rate-limit
+#   strategy, which recent `limits` releases removed.
+# - It imports the library of a Lightning provider (breez_sdk_spark)
+#   whose required version is gone from the package index.
 _MINT_LAUNCHER = """\
 import sys
+import types
+
+try:
+    import breez_sdk_spark
+except ImportError:
+    class Absent(types.ModuleType):
+        def __getattr__(self, name):
+            return type(name, (), {})
+    sys.modules["breez_sdk_spark"] = Absent("breez_sdk_spark")
 
 from limits.strategies import STRATEGIES
 
@@ -243,8 +225,7 @@ def resolve_cli():
 def cli_version(cashu_bin, workdir):
     """Version string from `cashu info`, run offline: fresh temp
     CASHU_DIR and a dead loopback --host. info prints wallet-local
-    state without contacting the mint (verified against 0.18.1), so
-    the version gate works with no mint anywhere. Raises
+    state and does not mind that the mint is not there. Raises
     ContractFailure when the CLI fails or prints no Version line."""
     wallet_dir = workdir / "version-gate-wallet"
     wallet_dir.mkdir(parents=True, exist_ok=True)
@@ -326,18 +307,14 @@ class EphemeralMint:
     all state under the test workdir (including HOME, so the default
     data dir cannot escape it). FAKEWALLET_BRR auto-marks mint quotes
     paid, so the fund leg needs no LN payer; the *_STATE knobs make
-    melt payments settle immediately (SETTLED) or hang forever
-    (PENDING), which is how the exit-0 trap is reproduced against
-    the real CLI. Runs under the nutshell env's interpreter (this
-    script re-execs into it before constructing one)."""
+    melt payments settle immediately. Runs under the nutshell env's
+    interpreter (this script re-execs into it before constructing
+    one)."""
 
-    def __init__(self, workdir, port, fakewallet_state):
+    def __init__(self, workdir, port):
         self.workdir = Path(workdir)
         self.port = port
-        self.state = fakewallet_state
-        self.log_path = self.workdir / (
-            "mint-%s.log" % fakewallet_state.lower()
-        )
+        self.log_path = self.workdir / "mint.log"
         self.proc = None
         self._log = None
 
@@ -355,8 +332,8 @@ class EphemeralMint:
             "FAKEWALLET_BRR": "TRUE",
             "FAKEWALLET_DELAY_INCOMING_PAYMENT": "0",
             "FAKEWALLET_DELAY_OUTGOING_PAYMENT": "0",
-            "FAKEWALLET_PAY_INVOICE_STATE": self.state,
-            "FAKEWALLET_PAYMENT_STATE": self.state,
+            "FAKEWALLET_PAY_INVOICE_STATE": "SETTLED",
+            "FAKEWALLET_PAYMENT_STATE": "SETTLED",
         }
         self._log = open(self.log_path, "ab")
         self.proc = subprocess.Popen(
@@ -372,9 +349,8 @@ class EphemeralMint:
                 rc = self.proc.returncode
                 self.stop()
                 raise ContractFailure(
-                    "ephemeral mint (%s) exited rc=%d before ready; "
-                    "log: %s" % (self.state, rc,
-                                 _tail(self._log_text(), 8))
+                    "ephemeral mint exited rc=%d before ready; "
+                    "log: %s" % (rc, _tail(self._log_text(), 8))
                 )
             try:
                 with urllib.request.urlopen(url, timeout=2):
@@ -383,8 +359,8 @@ class EphemeralMint:
                 time.sleep(0.25)
         self.stop()
         raise ContractFailure(
-            "ephemeral mint (%s) not ready within %ds; log: %s"
-            % (self.state, timeout_s, _tail(self._log_text(), 8))
+            "ephemeral mint not ready within %ds; log: %s"
+            % (timeout_s, _tail(self._log_text(), 8))
         )
 
     def _log_text(self):
@@ -453,9 +429,9 @@ def _corrupt_dleq(token):
     bit-flipped, via the pinned nutshell's own V4 codec. Refuses to
     produce a vacuous corruption: every proof must carry DLEQ before
     AND after re-serialization, because the wallet skips verification
-    for proofs without DLEQ (NUT-12 optionality) and 0.18.1's
+    for proofs without DLEQ (NUT-12 optionality) and nutshell's
     serializer drops DLEQ unless asked to keep it - a stripped token
-    would be accepted and read as a false M2 pass."""
+    would be accepted and read as a false pass."""
     from cashu.core.base import TokenV4
 
     try:
@@ -470,7 +446,7 @@ def _corrupt_dleq(token):
     missing = [p for p in proofs if p.d is None]
     if missing:
         raise ContractFailure(
-            "`cashu send -y -d` produced %d/%d proofs WITHOUT DLEQ; "
+            "`cashu send -d` produced %d/%d proofs WITHOUT DLEQ; "
             "the -d contract is broken (doc 07 §2)"
             % (len(missing), len(proofs))
         )
@@ -487,46 +463,217 @@ def _corrupt_dleq(token):
     return corrupted, len(proofs)
 
 
-def _raw_receive(cashu_bin, mint_url, token):
-    """One receive call outside ecash._run, argv-identical to it
-    (connection flag first, argv list, CASHU_DIR pinned via env), so
-    the FULL stderr is available: EcashError truncates stderr to 200
-    chars and the DLEQ-naming assert needs the error's final line."""
-    cmd = [str(cashu_bin), "--host=" + mint_url, "receive", token]
-    env = dict(os.environ)
+def _petcli(cashu_bin, mint_url, workdir, *args):
+    """One of petcli's wallet commands, on a wallet of the petitioner's
+    own. Returns what the wallet printed."""
+    env = dict(
+        os.environ, PETCLI_CASHU_BIN=str(cashu_bin), MINT_URL=mint_url,
+        CASHU_DIR=str(workdir / "petitioner"),
+    )
     proc = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=60, env=env,
+        [sys.executable, str(REPO_ROOT / "petitioner/src/petcli.py"),
+         "advanced", "ecash", *args],
+        capture_output=True, text=True, timeout=60, env=env,
     )
-    return proc.returncode, proc.stdout, proc.stderr
+    said = json.loads(proc.stdout)
+    if said.get("exit_code") != 0:
+        raise ContractFailure("petcli %s: %s" % (args[0], said))
+    return said["stdout"]
 
 
-def run_parser_fixtures(checks):
-    """Layer 1: the arbiter's melt-settlement classifier against the
-    recorded 0.18.1 shapes. Runs everywhere, no CLI needed."""
-    for i, shape in enumerate(_SETTLED_SHAPES):
-        checks.check(
-            "M1 fixture: recorded settled shape %d reads settled" % i,
-            executor._melt_settled(shape),
-            repr(shape[:80]),
-        )
-    for i, shape in enumerate(_PENDING_SHAPES):
-        checks.check(
-            "M1 fixture: recorded pending shape %d does NOT read settled" % i,
-            not executor._melt_settled(shape),
-            repr(shape[:80]),
-        )
+def check_round_trip(checks, cashu_bin, mint_url, workdir):
+    """The mint here pays nobody, so our node's stand-in calls an invoice
+    settled when that many sats have left the arbiter's eCash wallet."""
+    import bolt11
+
+    invoices = {}
+
+    def wallet_sats():
+        return executor._parse_balance(ecash._run("balance"))
+
+    def decodepayreq(invoice):
+        asked = bolt11.decode(invoice)
+        return {"num_msat": asked.amount_msat, "timestamp": asked.date,
+                "expiry": asked.expiry, "payment_hash": asked.payment_hash}
+
+    def addinvoice(sats):
+        payment_hash = str(len(invoices))
+        invoices[payment_hash] = sats, wallet_sats()
+        return _make_bolt11(sats, "defund"), payment_hash
+
+    def lookupinvoice(payment_hash):
+        sats, before = invoices[payment_hash]
+        settled = before - wallet_sats() >= sats
+        return {"state": "SETTLED" if settled else "OPEN", "amt_paid_sat": sats}
+
+    lnd.decodepayreq, lnd.addinvoice, lnd.lookupinvoice = decodepayreq, addinvoice, lookupinvoice
+    lnd.payinvoice = lambda invoice, max_fee: {"status": "SUCCEEDED", "fee_msat": "2500"}
+    lnd.not_ready = lambda channels: None
+    lnd.receivable_sats = lambda: 1000000
+    os.environ["SPACER_TIMING_MODE"] = "test"
+    timing._TEST_MINT_GAP_MIN_S = timing._TEST_MINT_GAP_MAX_S = 0.01
+    audit.configure(workdir / "audit.log")
+    state.configure(workdir / "state.db")
+    state.migrate()
+
+    params = {"amount_sats": 10000}
+    timing.enqueue_action("out", "fund_ecash", params)
+    funded = executor._execute_fund_ecash("out", params)
+    _petcli(cashu_bin, mint_url, workdir, "receive", "--token", funded["token"])
+    sent = _petcli(cashu_bin, mint_url, workdir, "send", "--amount-sats", "5000")
+    params = {"token": executor._parse_token(sent)}
+    timing.enqueue_action("back", "defund_ecash", params)
+    returned = executor._execute_defund_ecash("back", params)
+    for _ in range(5):
+        if executor._look_at is not None:
+            executor._empty_ecash_wallet()
+    # 3 sats for the way there; of the 5,000 a reserve of 150 stays.
+    out = ecash.outstanding_sats()
     checks.check(
-        "M1 fixture: empty/None melt output does NOT read settled",
-        not executor._melt_settled("") and not executor._melt_settled(None),
+        "round trip: 10,000 sat to the petitioner, 5,000 back "
+        "(%d invoices)" % len(invoices),
+        returned == {"status": "defunded", "amount_sats": 5000}
+        and executor._look_at is None and 5153 <= out <= 5155,
+        "%s, outstanding %d" % (returned, out),
     )
+    try:
+        ecash.receive(params["token"])
+        why = "it was claimed twice"
+    except ecash.EcashError as e:
+        why = "" if isinstance(e, ecash.Refused) else str(e)
+    checks.check("a spent token is refused, and clearly so", not why, why)
+
+
+def check_forged_tokens(checks, token):
+    """Whatever a petitioner does to a token, it is refused, and clearly
+    so, or it is worth what it says. Never "nobody knows"."""
+    coins = [coin for _, coin in executor._coins(json.loads(ecash.decode(token)))]
+    other = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+
+    def change(name, **fields):
+        forged = [dict(coins[0], **fields)] + coins[1:]
+        forged = {"token": [{"mint": ecash._mint_url(), "proofs": forged}], "unit": "sat"}
+        forged = "cashuA" + base64.urlsafe_b64encode(json.dumps(forged).encode()).decode()
+        try:
+            says = ecash.receive(executor._check_token(ecash, forged)[1])
+        except (ecash.Refused, executor.NotSent):
+            return
+        except ecash.EcashError as e:
+            says = str(e)
+        unclear.append("%s: %s" % (name, says[-150:]))
+
+    unclear = []
+    for name, fields in (
+        ("a made-up secret", {"secret": "ab" * 32}),
+        ("another signature", {"C": other}),
+        ("a signature that is no point", {"C": "02" + "0" * 63 + "5"}),
+        ("a coin twice", coins[1]),
+        ("an amount that the mint has no key for", {"amount": 2 ** 64}),
+        ("more sats than there are", {"amount": 2 ** 63}),
+        ("an amount that is no power of two", {"amount": 3}),
+        ("a key set of nobody", {"id": "00" + "ab" * 7}),
+        ("a new key set of nobody", {"id": "01" + "ab" * 7}),
+        ("a new key set of nobody, in full", {"id": "01" + "ab" * 32}),
+        ("a spending condition", {"secret": json.dumps(["P2PK", {"nonce": "ab", "data": other, "tags": []}])}),
+    ):
+        change(name, **fields)
+    checks.check("forged tokens are refused, and clearly so", not unclear, "; ".join(unclear))
+
+
+def check_recovery(checks):
+    """A wallet directory that is put back to an older state is just like
+    one whose program was killed before the mint's answer arrived."""
+
+    def forget(wallet, step, numbers=True):
+        """Do this step, but let the wallet forget that it did, and maybe
+        also that it used up numbers for it."""
+        before = ecash.wallet_dir(wallet + "-before")
+        shutil.copytree(ecash.wallet_dir(wallet), before)
+        step()
+        used = ecash._numbers_used(wallet)
+        shutil.rmtree(ecash.wallet_dir(wallet))
+        before.rename(ecash.wallet_dir(wallet))
+        if not numbers:
+            database = ecash.wallet_dir(wallet) / "wallet" / "wallet.sqlite3"
+            with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+                conn.execute("UPDATE keysets SET counter = ? WHERE active", (used,))
+
+    def wallet_sats():
+        return executor._parse_balance(ecash._run("balance"))
+
+    def fund(handle):
+        _, quote = executor._parse_mint_quote(ecash.mint_quote(handle, 1000))
+        audit.record("action_started", {
+            "handle": handle, "op": "fund_ecash", "amount_sats": 1000,
+            "mint_quote": quote, "payment_hash": "feed",
+        })
+        return lambda: ecash.mint(handle, 1000, quote)
+
+    def nothing_done(handle):
+        fund(handle)
+
+    def issued_unheard(handle):
+        forget(ecash.fund_wallet(handle), fund(handle))
+
+    def issued(handle):
+        fund(handle)()
+
+    def token_made(handle):
+        ecash.send(fund(handle)(), 1000)
+
+    for cut in (nothing_done, issued_unheard, issued, token_made):
+        cut(cut.__name__)
+        before = wallet_sats()
+        found = recover_ecash.recover(cut.__name__)
+        gained = wallet_sats() - before
+        checks.check(
+            "recovery: a funding that was cut off (%s)" % cut.__name__,
+            found == 1000 and 990 <= gained <= 1000,
+            "found %d, gained %d" % (found, gained),
+        )
+    tokens = [
+        executor._parse_token(ecash.send(fund(handle)(), 1000)) for handle in ("spent", "lost", "later")
+    ]
+    ecash.receive(tokens[0])
+    # Every refused token uses up numbers, and the wallet, left to itself,
+    # looks no further than 50 empty ones.
+    used = ecash._numbers_used("own")
+    for _ in range(50):
+        if ecash._numbers_used("own") < used + 120:
+            try:
+                ecash.receive(tokens[0])
+            except ecash.Refused:
+                pass
+    checks.check("a refused token uses up secret numbers", ecash._numbers_used("own") >= used + 120)
+    before = wallet_sats()
+    # The wallet writes them down before it asks the mint for a swap.
+    forget("own", lambda: ecash.receive(tokens[1]), numbers=False)
+    lost = before + 1000 - wallet_sats()
+    found = recover_ecash.recover_own()
+    checks.check(
+        "recovery: a defund whose answer got lost, after many refused tokens",
+        lost == 1000 and 980 <= found == wallet_sats() - before,
+        "lost %d, found %d" % (lost, found),
+    )
+    before = wallet_sats()
+    checks.check(
+        "recovery: with nothing missing it changes nothing",
+        recover_ecash.recover_own() == 0 and wallet_sats() == before,
+    )
+    try:
+        ecash.receive(tokens[2])
+        why = ""
+    except ecash.EcashError as e:
+        why = str(e)
+    checks.check("recovery: the wallet goes on working", not why and wallet_sats() >= before + 990, why)
 
 
 def run_live_contract(checks, cashu_bin, workdir):
-    """Layers 2b-3: drive the real pinned CLI against the ephemeral
-    mint THROUGH the arbiter's own ecash.py wrapper. Wallet env is
-    set process-wide because ecash._run snapshots os.environ per
-    call; everything points into the temp workdir and the mint URL
-    is always the loopback mint."""
+    """Drive the real pinned CLI against the ephemeral mint THROUGH the
+    arbiter's own ecash.py wrapper. Wallet env is set process-wide
+    because ecash._run snapshots os.environ per call; everything points
+    into the temp workdir and the mint URL is always the loopback
+    mint."""
     port = _free_port()
     mint_url = "http://127.0.0.1:%d" % port
     os.environ["CASHU_BIN"] = str(cashu_bin)
@@ -534,81 +681,45 @@ def run_live_contract(checks, cashu_bin, workdir):
     os.environ["CASHU_DIR"] = str(workdir / "wallet")
     os.environ.setdefault("CASHU_TIMEOUT_S", "60")
 
-    mint = EphemeralMint(workdir, port, "SETTLED")
+    mint = EphemeralMint(workdir, port)
+    down = ecash.mint_answers()
     mint.start()
     try:
-        # Fund leg: quote parse contract, then issuance (BRR has
-        # already marked the quote paid; no payer needed).
-        quote_out = ecash.mint_quote(5000)
-        try:
-            _, quote_id = executor._parse_mint_quote(quote_out)
-            checks.check(
-                "fund leg: mint-quote stdout parses "
-                "(executor._parse_mint_quote)", True,
-            )
-        except executor.EcashParseError:
-            checks.check(
-                "fund leg: mint-quote stdout parses "
-                "(executor._parse_mint_quote)",
-                False, _tail(quote_out),
-            )
-            raise ContractFailure(
-                "cannot fund the test wallet without a quote id"
-            )
-        ecash.mint(5000, quote_id)
-
-        # M1, settled: the backend settles instantly, so pay output
-        # must read settled through the arbiter's own classifier.
-        settled_out = ecash.pay(_make_bolt11(1000, "settled"))
         checks.check(
-            "M1 live: settled melt reads settled "
-            "(executor._melt_settled)",
-            executor._melt_settled(settled_out),
-            _tail(settled_out),
+            "a mint that is down is noticed, and one that is up, too",
+            not down and ecash.mint_answers(),
         )
+        check_round_trip(checks, cashu_bin, mint_url, workdir)
 
-        # M2: a DLEQ-bearing handoff token, its corrupted twin, and
-        # the executor's offline decode parse.
-        send_out = ecash.send(1500)
-        try:
-            token = executor._parse_token(send_out)
-            checks.check(
-                "handoff leg: send stdout parses "
-                "(executor._parse_token)", True,
-            )
-        except executor.EcashParseError:
-            checks.check(
-                "handoff leg: send stdout parses "
-                "(executor._parse_token)",
-                False, _tail(send_out),
-            )
-            raise ContractFailure(
-                "cannot run the DLEQ contract without a token"
-            )
-        claimed = executor._decode_and_pin(ecash, token)
+        # DLEQ: a DLEQ-bearing handoff token and its corrupted twin.
+        _, quote_id = executor._parse_mint_quote(ecash.mint_quote("dleq", 1500))
+        token = executor._parse_token(ecash.send(ecash.mint("dleq", 1500, quote_id), 1500))
+        claimed, _ = executor._check_token(ecash, token)
         checks.check(
-            "decode leg: mint pin + value parse "
-            "(executor._decode_and_pin)",
+            "decode: mint pin + value parse (executor._check_token)",
             claimed == 1500,
             "claimed %r, sent 1500" % claimed,
         )
+        check_forged_tokens(checks, token)
         corrupted, proof_count = _corrupt_dleq(token)
         checks.check(
-            "M2 live: send -y -d embeds DLEQ on every proof (%d)"
+            "DLEQ: send -d embeds DLEQ on every proof (%d)"
             % proof_count,
             proof_count > 0,
         )
-        rc, r_out, r_err = _raw_receive(cashu_bin, mint_url, corrupted)
+        try:
+            accepted, why = ecash.receive(corrupted), ""
+        except ecash.EcashError as e:
+            accepted, why = None, str(e)
         checks.check(
-            "M2 live: corrupted-DLEQ token REJECTED at receive",
-            rc != 0,
-            "receive exited 0 and accepted the counterfeit: %s"
-            % _tail(r_out),
+            "DLEQ: corrupted-DLEQ token REJECTED at receive",
+            accepted is None,
+            "receive accepted the counterfeit: %s" % _tail(accepted),
         )
         checks.check(
-            "M2 live: rejection names DLEQ (not some other failure)",
-            "dleq" in (r_out + r_err).lower(),
-            _tail(r_err),
+            "DLEQ: rejection names DLEQ (not some other failure)",
+            "dleq" in why.lower(),
+            why,
         )
         try:
             ecash.receive(token)
@@ -616,38 +727,14 @@ def run_live_contract(checks, cashu_bin, workdir):
         except ecash.EcashError as e:
             intact_ok, intact_note = False, str(e)
         checks.check(
-            "M2 live: intact token accepted (rejection was "
+            "DLEQ: intact token accepted (rejection was "
             "DLEQ-specific, wallet still functional)",
             intact_ok, intact_note,
         )
-    finally:
+        check_recovery(checks)
+        # By now the wallet has stored what the mint says about itself.
         mint.stop()
-
-    # M1, pending: same mint identity (key, database, port) so the
-    # wallet's remaining proofs stay spendable, but the backend now
-    # leaves outgoing payments pending forever - the live exit-0
-    # trap. ecash.pay returning (exit 0) with un-settled output is
-    # the recorded 0.18.1 behavior; a future CLI that instead exits
-    # nonzero fails SAFE (the defund handler already treats a raise
-    # as failure), so that shape change is noted loudly, not failed.
-    mint = EphemeralMint(workdir, port, "PENDING")
-    mint.start()
-    try:
-        try:
-            pending_out = ecash.pay(_make_bolt11(1000, "pending"))
-        except ecash.EcashError as e:
-            print(
-                "NOTE  pending melt now exits nonzero (0.18.1 exited "
-                "0); safe direction, but re-verify the trap on the "
-                "next pin bump: %s" % str(e)[:160]
-            )
-            pending_out = ""
-        checks.check(
-            "M1 live: pending melt does NOT read settled "
-            "(the exit-0 trap)",
-            not executor._melt_settled(pending_out),
-            _tail(pending_out),
-        )
+        checks.check("a mint that dies later is noticed", not ecash.mint_answers())
     finally:
         mint.stop()
 
@@ -758,8 +845,6 @@ def main(argv=None):
     label = "mint-contract smoke" if smoke else "mint-contract"
     workdir = Path(tempfile.mkdtemp(prefix="mint-contract-"))
     try:
-        run_parser_fixtures(checks)
-
         if smoke:
             run_smoke(checks, workdir)
             return checks.summary(label)
@@ -775,12 +860,8 @@ def main(argv=None):
                     "eCash build must install the pinned nutshell",
                 )
             else:
-                print(
-                    "SKIP  version pin + live CLI contract: no cashu "
-                    "CLI at CASHU_BIN or the deployed default "
-                    "(hermetic checkout; parser fixtures above still "
-                    "gate; eCash builds set MINT_CONTRACT_REQUIRE_CLI=1)"
-                )
+                print("SKIP  no cashu CLI at CASHU_BIN or the deployed default")
+                return SKIPPED
             return checks.summary(label)
 
         pin = read_pin(PIN_PATH)
@@ -821,8 +902,7 @@ def main(argv=None):
 
         try:
             run_live_contract(checks, cli, workdir)
-        except (ecash.EcashError, executor.EcashParseError,
-                ContractFailure) as e:
+        except Exception as e:
             checks.check(
                 "live mint contract run completed",
                 False,
