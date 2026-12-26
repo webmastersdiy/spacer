@@ -1,13 +1,12 @@
 """
 Result registry (§4.8).
 
-Arbiter-side storage for completed results - and for delayed
-rejections - awaiting petitioner pickup. After the result-delay
-window elapses on a valid action, or after the rejection-delivery
-window elapses on a §4.7 "destination unavailable" outcome, the
-(filtered, banded, tokenized) result is deposited into this
-registry against the original handle. The petitioner retrieves it
-by polling the privacy gateway for that handle.
+Arbiter-side storage for completed results - and for refusals at a
+gate, such as the §4.7 "destination unavailable" - awaiting petitioner
+pickup. After its delays (timing.py), the (filtered, banded, tokenized)
+result is deposited into this registry against the request's handle.
+The petitioner retrieves it by polling the privacy gateway for that
+handle.
 
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §4.8.
 
@@ -127,13 +126,11 @@ class DepositError(Exception):
 def deposit(handle, result, kind="result"):
     """Deposit a completed outcome against handle.
 
-    Called by the timing-layer drainer after the result-delay window
-    elapses on a regular result, or after the rejection-delivery
-    window elapses on a §4.7 "destination unavailable" rejection.
+    Called by the timing-layer drainer when the delay is over.
 
     Arguments:
-      handle: opaque acknowledgment string returned at submission time.
-              Must be a non-empty string.
+      handle: the opaque handle of the request. Must be a non-empty
+              string.
       result: the (filtered, banded, tokenized) outcome body. Must be
               JSON-serializable; the petitioner sees this verbatim on
               the next non-throttled poll.

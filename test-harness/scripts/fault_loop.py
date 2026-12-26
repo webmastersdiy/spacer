@@ -30,6 +30,7 @@ same time; the whole loop takes about two minutes, most of it the
 import argparse
 import fcntl
 import http.client
+import itertools
 import json
 import os
 import resource
@@ -344,6 +345,40 @@ class Rig:
             return json.loads(conn.getresponse().read())
         finally:
             conn.close()
+
+    def petcli(self, *args, port=None):
+        """The petitioner's own program. Returns what it says."""
+        out = subprocess.run(
+            [sys.executable, str(REPO / "petitioner/src/petcli.py"), *map(str, args),
+             "--port", str(port or self.port), "--timeout-s", "10"],
+            env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        assert out.returncode == 0 and not out.stderr, out.stderr.strip()[-300:]
+        return json.loads(out.stdout)
+
+    def tunnel(self, losses):
+        """A way to the arbiter on which the first answers get lost.
+        Returns its port."""
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def copy(source, target):
+            try:
+                while data := source.recv(65536):
+                    target.sendall(data)
+            except OSError:
+                pass
+
+        def carry():
+            for n in itertools.count():
+                petcli = listener.accept()[0]
+                with petcli, socket.create_connection(("127.0.0.1", self.port)) as arbiter:
+                    threading.Thread(target=copy, args=(petcli, arbiter), daemon=True).start()
+                    answer = b"".join(iter(lambda: arbiter.recv(65536), b""))
+                    if n >= losses:
+                        petcli.sendall(answer)
+
+        threading.Thread(target=carry, daemon=True).start()
+        return listener.getsockname()[1]
 
     def send_bitcoin(self, token, sats=1000):
         reply = self.ask(op="manage_bitcoin", recipient_token=token, amount_sats=sats)
@@ -876,6 +911,33 @@ def lost_answer(rig):
 
 
 @case
+def lost_acknowledgment(rig):
+    """A request that is sent again, because nobody answered, counts once."""
+    r = rig(mode="ecash")
+    r.allowance(5000)
+    r.start()
+    handles = []
+    for write in (
+        ["submit", "manage-bitcoin", "--to-token", r.register(ADDRESS_A), "--amount-sats", "1000"],
+        # No one-time token protects this one.
+        ["advanced", "ecash", "fund", "--amount-sats", "2000"],
+    ):
+        port = r.tunnel(losses=2)
+        lost = r.petcli(*write, port=port)
+        assert lost["_petcli_transport_error"], lost
+        again = [*write, "--handle", lost["_petcli_handle"]]
+        assert "_petcli_transport_error" in r.petcli(*again, port=port)
+        found = r.petcli(*again, port=port)
+        assert (found["status"], found["handle"]) == ("received", lost["_petcli_handle"]), found
+        handles.append(found["handle"])
+    assert [r.outcome(h)["status"] for h in handles] == ["sent", "funded"]
+    # The same after the outcome.
+    assert r.petcli(*again)["status"] == "received"
+    assert len(r.events("request_repeated")) == 5 and len(r.events("action_enqueued")) == 2
+    assert sorted(p["sats"] for p in r.payments()) == [1000, 2000], r.payments()
+
+
+@case
 def stalled_connection(rig):
     """A connection that stops half-way does not stop the arbiter."""
     r = rig()
@@ -921,6 +983,9 @@ def typo_in_the_approvals(rig):
     r.start()
     assert r.outcome(r.send_bitcoin(token))["status"] == "failed"
     assert not r.payments()
+    # As late as a payment that fails: if it came sooner, "not allowed"
+    # and "not enough money" would be two different answers.
+    assert 10 <= r.events("decision_defer_rejection")[0]["payload"]["hold_s"] <= 30
 
 
 @case
@@ -1412,13 +1477,8 @@ def petcli_when_the_tunnel_is_up_but_the_arbiter_is_not(rig):
                 pass
 
         threading.Thread(target=hang_up, daemon=True).start()
-        out = subprocess.run(
-            [sys.executable, str(REPO / "petitioner/src/petcli.py"), "query", "balance",
-             "--port", str(listener.getsockname()[1]), "--timeout-s", "5"],
-            capture_output=True, text=True, timeout=30,
-        )
-    assert "Traceback" not in out.stderr, out.stderr.strip().splitlines()[-1]
-    assert "_petcli_transport_error" in json.loads(out.stdout), out.stdout
+        said = rig().petcli("query", "balance", port=listener.getsockname()[1])
+    assert "_petcli_transport_error" in said, said
 
 
 def _invoice(prefix):

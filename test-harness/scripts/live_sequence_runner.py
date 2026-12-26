@@ -436,10 +436,6 @@ def submit_and_result(watch, args, desc, result_timeout=330):
     log(f"  {desc}: handle={handle} (estimate {resp.get('_petcli_estimate_window_s')}s)")
     watch.wait_for(ev("result_deposit", handle=handle), result_timeout,
                    f"result_deposit for {desc}")
-    # --handle=<value>, not --handle <value>: a result handle is
-    # secrets.token_urlsafe, which can begin with '-'; passed as a
-    # separate argv token argparse would read it as a flag (seen live in
-    # sequence B). The =form binds it as the value regardless.
     poll = petcli("result", "poll", f"--handle={handle}")
     if poll.get("status") != "result":
         raise StepError(f"{desc}: poll after deposit not result: {poll}")
@@ -679,10 +675,10 @@ def cmd_cycle():
         raise StepError(f"unknown-handle poll: {nz}")
     watch.wait_for(ev("result_poll_unknown", handle=ghost), 10,
                    "unknown-handle audit")
-    th = petcli("result", "poll", f"--handle={h1}")
+    th = petcli("result", "poll", f"--handle={ghost}")
     if th != {"status": "not_yet"}:
         raise StepError(f"floor-throttled poll: {th}")
-    watch.wait_for(ev("result_poll_throttled", handle=h1), 10,
+    watch.wait_for(ev("result_poll_throttled", handle=ghost), 10,
                    "throttled audit")
     # Past the poll floor and within a day the same result comes again.
     aged = [h for h in st["handles"] if 660 < t_start - h["ts"] < 80000]

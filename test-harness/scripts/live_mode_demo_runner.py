@@ -87,7 +87,7 @@ def _refuse_mode_records(mode, op, payload):
     Since sp-tb0, a recognized-but-disabled extension WRITE does not refuse
     synchronously: the mode gate audits decision_refuse_mode and DEFERS the
     refusal (received-ack + opaque handle; the uniform failed surfaces on a
-    later poll after the rejection window). This helper captures the whole
+    later poll, as late as a payment). This helper captures the whole
     petitioner-visible story: submit ack, then - after force-draining the
     rejection past its window, exactly as the executor's result drainer
     would - the one poll that returns the uniform failure.

@@ -674,11 +674,10 @@ the petitioner side: ok (the call proceeds) or refused. That bit is
 not delivered at submit: a refused state-changing call returns the
 SAME `received` + handle acknowledgment a gate-passed write returns,
 and the refusal is deferred through the result registry (see [Result
-delay](#result-delay)) on a 1-hour ± 30-minute randomized delay, so
-the petitioner cannot correlate submission time with response time and
-cannot tell at submit whether the call passed or was refused. (Test
-mode collapses this delay; see the test-mode timing rules in the
-architecture overview's exit criteria.) Wired in
+delay](#result-delay)) for as long as the outcome of a payment, so
+the petitioner cannot correlate submission time with response time, and
+cannot tell, at submit or later, whether a gate refused the call or the
+node could not pay. Wired in
 `arbiter/src/gateway.py` (`_defer_rejection_and_ack`): every write-op
 gate miss - denomination, registry, standing approval, the eCash
 allowance cap, the extension/mode gate, and the unknown-op HITL park -

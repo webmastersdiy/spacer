@@ -853,7 +853,7 @@ VARIANTS = [
             "wire carries the same received-ack a pass returns; audit "
             "carries decision_refuse_denomination with the requested "
             "amount plus the decision_defer_rejection tail (handle + "
-            "the rejection window's committed ready_at)."
+            "its committed ready_at)."
         ),
     },
     # --- submit manage-bitcoin: the registry gate. State-changing ops

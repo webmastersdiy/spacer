@@ -1317,7 +1317,8 @@ esac
         assert results.poll(overdue)[1]["status"] == "sent" and len(lines("moved")) == before + 1
         assert registry.lookup(token)[0] == "used"
         # The same for a result that was delivered, but not dropped.
-        timing.enqueue_result(overdue, {"status": "sent"})
+        with state.connect() as conn:
+            timing._insert_result(conn, overdue, {"status": "sent"}, "result")
         assert deliver_due_results(now=far) == 0 and timing.due_results(now=far) == []
 
         # --- an orderly stop starts nothing new ----------------------

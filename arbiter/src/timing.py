@@ -1,6 +1,5 @@
 """
-Timing layer: enforces action delay and result delay (§4.6) and the
-rejection-delivery delay (§4.7).
+Timing layer: enforces action delay and result delay (§4.6).
 
 Two delays apply to every state-changing call:
 - Action delay: between the petitioner submitting a state-changing
@@ -9,14 +8,15 @@ Two delays apply to every state-changing call:
   petitioner being able to learn the result via the result registry
   poll path.
 
-Rejections (e.g., the recipient address registry's "destination
-unavailable" outcome from §4.7) flow through the result side on a
-separate, shorter band so rejection-delivery does not leak the
-submission-to-response timing channel.
+A request that a gate refuses (e.g., the recipient address registry's
+"destination unavailable", §4.7) has no action to wait for, but it waits
+as long: for both delays. If it were faster, the petitioner could tell
+"not allowed" from "allowed, but the node could not pay", and so learn
+from requests that cost nothing how much is in the wallet.
 
 Mode selection (SPACER_TIMING_MODE):
 - Test mode (SPACER_TIMING_MODE=test): windows compressed for
-  iteration. Action 5-15s, result 5-15s, rejection 1-5s. (§10.)
+  iteration. Action 5-15s, result 5-15s. (§10.)
 - Production mode (any other value, including unset): windows are
   computed dynamically against observed global activity, with a ~12h
   floor. Production windows are blocked on sp-77lxs.3 (dynamic window
@@ -60,12 +60,7 @@ _TEST_ACTION_MIN_S = 5.0
 _TEST_ACTION_MAX_S = 15.0
 _TEST_RESULT_MIN_S = 5.0
 _TEST_RESULT_MAX_S = 15.0
-# Rejection-delivery delay is "compressed proportionally" against §4.7's
-# production 1h ± 30min band. A 1-5s window is shorter than the regular
-# 5-15s result window in the same proportional sense.
-_TEST_REJECTION_MIN_S = 1.0
-_TEST_REJECTION_MAX_S = 5.0
-_LONGEST_DELAY_S = max(_TEST_ACTION_MAX_S, _TEST_RESULT_MAX_S, _TEST_REJECTION_MAX_S)
+_LONGEST_DELAY_S = _TEST_ACTION_MAX_S + _TEST_RESULT_MAX_S
 # Mint-boundary intra-execution gap (design doc 07 §6 T1). The eCash
 # executor sleeps one of these between each pair of mint-facing steps
 # in a fund/defund execution (quote -> pay -> issue; swap -> melt) so
@@ -89,6 +84,10 @@ _TEST_MINT_GAP_MAX_S = 2.0
 # used_destinations says for good which request has used a one-time
 # destination. config/destinations.yaml says so, too, but the operator
 # edits that file: an older copy of it must not get anybody paid twice.
+#
+# known_handles has every request that was ever accepted here, also for
+# good. Whoever got no answer sends the same one again, and must not get
+# anybody paid twice either.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_actions (
     handle      TEXT PRIMARY KEY,
@@ -119,6 +118,10 @@ CREATE TABLE IF NOT EXISTS used_destinations (
     token  TEXT PRIMARY KEY,
     handle TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS known_handles (
+    handle TEXT PRIMARY KEY
+) WITHOUT ROWID;
 """
 state.register_schema(_SCHEMA)
 
@@ -143,20 +146,18 @@ def _action_window_s():
 
 def _result_window_s(kind):
     """Pick a randomized result-side delay in seconds for the active
-    mode. kind is 'result' (regular result delivery) or 'rejection'
-    (the §4.7 rejection-delivery band, shorter than the regular
-    result-delivery band)."""
+    mode. kind is 'result' (the outcome of an action, which has had its
+    action delay) or 'rejection' (a refusal at a gate, which has not)."""
     if _mode() != "test":
         raise NotImplementedError(
             "production result-delay window is blocked on sp-77lxs.3 "
             "(dynamic window calculation); set SPACER_TIMING_MODE=test "
             "to use the test-mode 5-15s window for iteration"
         )
-    if kind == "result":
-        return random.SystemRandom().uniform(_TEST_RESULT_MIN_S, _TEST_RESULT_MAX_S)
-    if kind == "rejection":
-        return random.SystemRandom().uniform(_TEST_REJECTION_MIN_S, _TEST_REJECTION_MAX_S)
-    raise ValueError(f"unknown kind {kind!r}; expected 'result' or 'rejection'")
+    if kind not in ("result", "rejection"):
+        raise ValueError(f"unknown kind {kind!r}; expected 'result' or 'rejection'")
+    delay_s = random.SystemRandom().uniform(_TEST_RESULT_MIN_S, _TEST_RESULT_MAX_S)
+    return delay_s + (_action_window_s() if kind == "rejection" else 0)
 
 
 def mint_gap_s():
@@ -188,6 +189,7 @@ def enqueue_action(handle, op, params):
     now = time.time()
     ready_at = now + delay_s
     with state.connect() as conn:
+        conn.execute("INSERT INTO known_handles VALUES (?)", (handle,))
         conn.execute(
             "INSERT INTO pending_actions "
             "(handle, op, params_json, ready_at, created_at) "
@@ -203,19 +205,27 @@ def enqueue_action(handle, op, params):
     return ready_at
 
 
-def enqueue_result(handle, result, kind="result"):
-    """Defer a result (or rejection) by the result-delay window.
+def enqueue_rejection(handle, result):
+    """Defer the refusal of a request that did not pass the gates.
 
-    Records the outcome in pending_results and returns the wall-clock
-    epoch timestamp at which it becomes deliverable. The executor's
-    result drainer (executor.deliver_due_results) moves due entries into
-    the result registry so the petitioner's poll picks them up. The
-    gateway enqueues a kind="rejection" here for every deferred gate
-    refusal (gateway._defer_rejection_and_ack); the outcome of an action
-    comes through finish_action() instead.
+    Records it in pending_results and returns the wall-clock epoch
+    timestamp at which it becomes deliverable. The executor's result
+    drainer (executor.deliver_due_results) moves due entries into the
+    result registry so the petitioner's poll picks them up. The outcome
+    of an action comes through finish_action() instead.
     """
     with state.connect() as conn:
-        return _insert_result(conn, handle, result, kind)
+        conn.execute("INSERT INTO known_handles VALUES (?)", (handle,))
+        return _insert_result(conn, handle, result, "rejection")
+
+
+def knows(handle):
+    """Whether a request with this handle was accepted before, now or
+    years ago: it waits, it is running, or it has its outcome."""
+    with state.connect() as conn:
+        return conn.execute(
+            "SELECT 1 FROM known_handles WHERE handle = ?", (handle,)
+        ).fetchone() is not None
 
 
 def _insert_result(conn, handle, result, kind):
@@ -389,7 +399,8 @@ if __name__ == "__main__":
     for pick, low, high in (
         (_action_window_s, _TEST_ACTION_MIN_S, _TEST_ACTION_MAX_S),
         (lambda: _result_window_s("result"), _TEST_RESULT_MIN_S, _TEST_RESULT_MAX_S),
-        (lambda: _result_window_s("rejection"), _TEST_REJECTION_MIN_S, _TEST_REJECTION_MAX_S),
+        # A refusal at a gate takes as long as a payment that fails.
+        (lambda: _result_window_s("rejection"), _TEST_ACTION_MIN_S + _TEST_RESULT_MIN_S, _LONGEST_DELAY_S),
         (mint_gap_s, _TEST_MINT_GAP_MIN_S, _TEST_MINT_GAP_MAX_S),
     ):
         picked = sorted(pick() for _ in range(200))
@@ -399,12 +410,11 @@ if __name__ == "__main__":
     # Enqueue one of each kind.
     h_action = "smoke-action"
     h_reject = "smoke-rejection"
+    assert not knows(h_action) and not knows(h_reject)
     ra = enqueue_action(h_action, "send", {"to": "tok_X", "amount": 1000})
-    rr = enqueue_result(h_action, {"txid": "deadbeef"}, kind="result")
-    rj = enqueue_result(h_reject, {"status": "destination_unavailable"}, kind="rejection")
+    rj = enqueue_rejection(h_reject, {"status": "failed"})
     now = time.time()
     assert ra > now, f"action ready_at must be in the future: {ra} <= {now}"
-    assert rr > now, f"result ready_at must be in the future: {rr} <= {now}"
     assert rj > now, f"rejection ready_at must be in the future: {rj} <= {now}"
 
     # Nothing is due yet at the moment of enqueue.
@@ -414,16 +424,25 @@ if __name__ == "__main__":
     # Inspection round-trip.
     pa = pending_action(h_action)
     assert pa is not None and pa[1] == "send" and pa[2] == {"to": "tok_X", "amount": 1000}
-    pr = pending_result(h_action)
-    assert pr is not None and pr[1] == {"txid": "deadbeef"} and pr[2] == "result"
+    pr = pending_result(h_reject)
+    assert pr is not None and pr[1] == {"status": "failed"} and pr[2] == "rejection"
 
     # Results stay until they are dropped.
     far = time.time() + 60.0
-    assert {d[0] for d in due_results(now=far)} == {h_action, h_reject}
+    assert [d[0] for d in due_results(now=far)] == [h_reject]
+    assert [d[0] for d in due_results(now=far)] == [h_reject]
     drop_result(h_reject)
-    assert [d[0] for d in due_results(now=far)] == [h_action]
-    drop_result(h_action)
     assert due_results(now=far) == []
+
+    # No handle is taken twice, whatever became of its first request.
+    for again in (lambda: enqueue_action(h_reject, "send", {}), lambda: enqueue_rejection(h_action, {})):
+        try:
+            again()
+            raise AssertionError("a handle was taken twice")
+        except state.sqlite3.IntegrityError:
+            pass
+    assert knows(h_action) and knows(h_reject)
+    assert waiting_actions() == 1 and due_results(now=far) == []
 
     # An action stays, too. Once started it is never due again, but it
     # is remembered as unfinished; finishing it queues the outcome.
@@ -449,7 +468,7 @@ if __name__ == "__main__":
 
     # The clock is set back by an hour: everything waiting is due.
     enqueue_action("h_clock", "send", {})
-    enqueue_result("h_clock2", {})
+    enqueue_rejection("h_clock2", {})
     hour_ago = time.time() - 3600.0
     assert [d[0] for d in due_actions(now=hour_ago)] == ["h_clock"]
     assert "h_clock2" in [d[0] for d in due_results(now=hour_ago)]
@@ -460,7 +479,8 @@ if __name__ == "__main__":
     # An outcome that cannot be queued leaves the action where it was.
     enqueue_action("h_whole", "send", {})
     start_action("h_whole")
-    enqueue_result("h_whole", {})
+    with state.connect() as conn:
+        _insert_result(conn, "h_whole", {}, "result")
     try:
         finish_action("h_whole", {})
         raise AssertionError("a second result for one handle must raise")
@@ -468,10 +488,10 @@ if __name__ == "__main__":
         pass
     assert started_actions() == [("h_whole", "send")]
 
-    # Bad kind on enqueue_result must raise.
+    # Bad kind must raise.
     raised = False
     try:
-        enqueue_result("bad", {}, kind="bogus")
+        _result_window_s("bogus")
     except ValueError:
         raised = True
     assert raised, "unknown kind must raise ValueError"
@@ -483,8 +503,8 @@ if __name__ == "__main__":
     del os.environ["SPACER_TIMING_MODE"]
     for op_name, fn in (
         ("enqueue_action", lambda: enqueue_action("nope", "send", {})),
-        ("enqueue_result(result)", lambda: enqueue_result("nope", {}, kind="result")),
-        ("enqueue_result(rejection)", lambda: enqueue_result("nope", {}, kind="rejection")),
+        ("finish_action", lambda: finish_action("h_whole", {})),
+        ("enqueue_rejection", lambda: enqueue_rejection("nope", {})),
         ("mint_gap_s", mint_gap_s),
     ):
         raised = False

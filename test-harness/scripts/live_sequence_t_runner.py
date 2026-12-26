@@ -127,8 +127,8 @@ def gateway_chains(records):
     """Split the run's records into per-request gateway chains.
 
     Returns a list of chains, each the contiguous gateway-thread records
-    of one request, ending at its disclosure. A body-parse failure has
-    no request_received; its chain opens at the decision_refuse
+    of one request, ending at its latency_normalized. A body-parse failure
+    has no request_received; its chain opens at the decision_refuse
     (reason=parse_failure) the gateway logs first. Non-gateway events
     (snapshot_refresh, executor/drainer records) are skipped - they are
     selected separately, by handle/token."""
@@ -147,7 +147,7 @@ def gateway_chains(records):
             current = [rec]
         else:
             current.append(rec)
-        if e == "disclosure":
+        if e == "latency_normalized":
             chains.append(current)
             current = None
     if current:
@@ -291,7 +291,7 @@ def run():
         raise R.StepError(f"early poll unexpected: {early}")
 
     # --- the deferred refusal surfaces: poll A after its deposit -----
-    watch.wait_for(R.ev("result_deposit", handle=h_a), 30,
+    watch.wait_for(R.ev("result_deposit", handle=h_a), 60,
                    "rejection deposit (A)")
     res_a = timed_op("poll A (after rejection deposit)",
                      {"op": "poll", "handle": h_a}, timings)
@@ -410,7 +410,7 @@ Beats, in order:
   resolves, standing approval matches, decision_allow + action_enqueued; the
   wire says received + handle ({fmt_ms('submit manage_bitcoin 1000')} ms) -
   byte-shape-identical to the refused ack
-- result_deposit (rejection band) then poll: the refusal surfaces as the
+- result_deposit (kind rejection) then poll: the refusal surfaces as the
   uniform {{"status": "failed"}} - indistinguishable from a genuinely failed
   send; which gate fired stays operator-side
 - manage_bitcoin_executed + registry_consume + result_deposit + the one

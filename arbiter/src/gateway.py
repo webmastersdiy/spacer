@@ -53,15 +53,19 @@ free pass-vs-refuse oracle a petitioner could use to map policy
 thresholds (a standing-approval amount band, the registry, the
 deployment mode). Instead the gateway returns the SAME
 {"status": "received", "handle": ...} a gate-passed write returns and
-enqueues a kind="rejection" on the timing layer
-(_defer_rejection_and_ack); the refusal surfaces only on the
-petitioner's later poll, after the rejection-delivery window, as the
-uniform _REJECTION_PAYLOAD. Submit thus carries no signal - by content
-or by timing - of whether the call passed or was refused, or which gate
-fired. Malformed input (parse / protocol error) and the not-yet-
+hands the refusal to the timing layer (_defer_rejection_and_ack); it
+surfaces only on the petitioner's later poll, when a payment that failed
+would, as the uniform _REJECTION_PAYLOAD. Submit thus carries no signal -
+by content or by timing - of whether the call passed or was refused, or
+which gate fired. Malformed input (parse / protocol error) and the not-yet-
 refreshed read path still refuse synchronously: those are not
 state-changing gate decisions and leak no policy the petitioner does
 not already hold.
+
+The same request again. The petitioner makes the handle of a write
+itself. So when the answer gets lost, it can send the same request with
+the same handle once more: the arbiter knows every handle it ever
+accepted, and does nothing but acknowledge it again.
 
 Every branch audit-logs at each decision point, and every response
 leaves through _reply(): its record is on disk first, then it waits for
@@ -85,9 +89,11 @@ import ipaddress
 import json
 import math
 import os
+import re
 import secrets
 import sys
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import audit
@@ -147,6 +153,11 @@ MAX_PLAIN_REQUEST_BYTES = 512
 _REFUSED = {"status": "refused"}
 _NOT_YET = {"status": "not_yet"}
 
+# What petcli makes up for every write: 128 random bits. Whoever could
+# guess one could ask for somebody else's result (§4.8 caveat). Hex,
+# because "-" in front would be an option on petcli's command line.
+_HANDLE = re.compile("[0-9a-f]{32}")
+
 # So many approved actions wait at the same time, and no more. They run
 # one after the other and some take minutes, so a petitioner could keep
 # all others waiting for days with worthless eCash tokens.
@@ -185,7 +196,8 @@ class _Handler(BaseHTTPRequestHandler):
     # The base class calls this for one thing only: the request did not
     # arrive in time. The connection is closed without an answer.
     def log_error(self, fmt, *args):
-        audit.record("decision_refuse", {"reason": "request_timeout"})
+        with _whole_steps(self.server):
+            audit.record("decision_refuse", {"reason": "request_timeout"})
 
     def setup(self):
         super().setup()
@@ -221,7 +233,8 @@ class _Server(HTTPServer):
     # The default prints a traceback to stderr. That fails when the
     # terminal is gone, and the failure would end the arbiter.
     def handle_error(self, request, client_address):
-        _record_error("connection", sys.exc_info()[1])
+        with _whole_steps(self):
+            _record_error("connection", sys.exc_info()[1])
 
 
 def process_request(handler):
@@ -253,6 +266,9 @@ def _decide(request):
     error must not look different from an ordinary answer, or its timing
     would tell what the operator is doing."""
     op = request["op"]
+    write = op not in _ONCHAIN_READ_OPS | _ADVANCED_READ_OPS | {"poll"}
+    if write:
+        request.setdefault("handle", secrets.token_hex(16))
     try:
         # On disk before anything is done about it. The full request, not
         # just the op (audit.py shortens eCash). Everything the petitioner
@@ -262,18 +278,31 @@ def _decide(request):
         # forensic detail in the audit log.
         audit.record("request_received", request)
         audit.hold()
+        if write and timing.knows(request["handle"]):
+            return _acknowledge_again(request)
         return _route(request)
     except Exception as e:
         _record_error(op, e)
-    if op == "poll":
-        return _NOT_YET
-    if op in _ONCHAIN_READ_OPS | _ADVANCED_READ_OPS:
-        return _REFUSED
+    if not write:
+        return _NOT_YET if op == "poll" else _REFUSED
     try:
-        return _defer_rejection_and_ack(op)
+        if timing.knows(request["handle"]):
+            return _acknowledge_again(request)
+        return _defer_rejection_and_ack(request)
     except Exception as e:
         _record_error(op, e)
         return _REFUSED
+
+
+def _acknowledge_again(request):
+    """A request with this handle was accepted before. Nothing more is
+    done; what became of the first one is in the result registry."""
+    audit.record("request_repeated", {"op": request["op"], "handle": request["handle"]})
+    return _received(request)
+
+
+def _received(request):
+    return {"status": "received", "handle": request["handle"]}
 
 
 def _record_error(where, error):
@@ -352,23 +381,23 @@ def _route(request):
                 "decision_refuse_denomination",
                 {"op": op, "requested_sats": amount},
             )
-            return _defer_rejection_and_ack(op)
+            return _defer_rejection_and_ack(request)
         resolved = _pseudonymize_inbound(request)
         if resolved is None:
             audit.record("decision_refuse_registry", {"op": op})
-            return _defer_rejection_and_ack(op)
+            return _defer_rejection_and_ack(request)
         if not standing_approvals.matches(op, resolved["recipient_token"], amount):
             audit.record(
                 "decision_defer_hitl",
                 {"op": op, "reason": "no_standing_approval"},
             )
             _hitl_park(request)
-            return _defer_rejection_and_ack(op)
+            return _defer_rejection_and_ack(request)
         # All gates passed. Enqueue on the timing layer and acknowledge
         # with an opaque handle; the executor (executor.py) drains the
         # due action against the real backend (bitcoind / LND) and the
         # result registry surfaces the outcome on the petitioner's poll.
-        return _enqueue_write_and_ack(op, _registry_write_params(resolved, amount))
+        return _enqueue_write_and_ack(request, _registry_write_params(resolved, amount))
 
     # eCash write op in ecash mode (doc 07 §3). No recipient_token -
     # the destination is structurally the operator-pinned mint - so
@@ -406,7 +435,7 @@ def _route(request):
         # concern, not this gate's.
         if op in _ADVANCED_READ_OPS:
             return _REFUSED
-        return _defer_rejection_and_ack(op)
+        return _defer_rejection_and_ack(request)
 
     # Unknown op. Park in the HITL queue, then defer the refusal through
     # the result registry so an unrecognized op is petitioner-
@@ -417,7 +446,7 @@ def _route(request):
     # skeleton) the deferred outcome is the uniform refusal.
     audit.record("decision_defer_hitl", {"op": op})
     _hitl_park(request)
-    return _defer_rejection_and_ack(op)
+    return _defer_rejection_and_ack(request)
 
 
 def _read_body(handler):
@@ -461,8 +490,14 @@ def _parse_request(raw):
     strings = [*obj, *(value for value in obj.values() if type(value) is str)]
     if not all(s.isascii() and s.isprintable() for s in strings):
         return None
+    # Only a poll may ask for anything. Any other handle names the
+    # request that it comes with, and a directory (executor.py).
+    if "handle" in obj and obj["op"] != "poll" and not (
+        type(obj["handle"]) is str and _HANDLE.fullmatch(obj["handle"])
+    ):
+        return None
     if len(raw) > MAX_PLAIN_REQUEST_BYTES and (
-        obj["op"] != "defund_ecash" or set(obj) != {"op", "token"}
+        obj["op"] != "defund_ecash" or not set(obj) <= {"op", "token", "handle"}
     ):
         return None
     return obj
@@ -634,13 +669,12 @@ def _pseudonymize_inbound(request):
     defers the refusal through the result registry
     (_defer_rejection_and_ack) and audit-logs decision_refuse_registry.
 
-    Per §4.7 production timing, registry refusals are deferred by the
-    rejection-delivery delay (1 hour ± 30 min) before the petitioner
-    sees them. This is wired (here + _defer_rejection_and_ack): the
-    caller returns the same received-ack a gate-passed write returns,
-    and the "destination unavailable" outcome surfaces later via the
-    petitioner's normal poll cadence as the uniform _REJECTION_PAYLOAD,
-    breaking the submission-to-response timing channel.
+    Per §4.7 the petitioner learns of a refusal as late as of a payment
+    that failed: the caller returns the same received-ack a gate-passed
+    write returns, and the "destination unavailable" outcome surfaces
+    later via the petitioner's normal poll cadence as the uniform
+    _REJECTION_PAYLOAD, breaking the submission-to-response timing
+    channel.
     """
     token = request.get("recipient_token")
     if not isinstance(token, str):
@@ -692,17 +726,6 @@ def _handle_poll(request):
     return _NOT_YET
 
 
-def _new_handle():
-    """Mint an opaque, unpredictable acknowledgment handle for a
-    deferred write. The petitioner gets it at submit and polls the
-    result registry with it later (doc 05 §3, §4.8). Unpredictable by
-    construction: the handle is the petitioner-binding identifier, so a
-    guessable one would let another party probe for someone else's
-    result (§4.8 caveat). Hex, because a handle that starts with "-"
-    would be an option on petcli's command line."""
-    return secrets.token_hex(16)
-
-
 def _ecash_action_params(op, request):
     """The minimal params the executor needs for an eCash write, so the
     timing queue stores only what the action requires rather than the
@@ -730,12 +753,12 @@ def _registry_write_params(resolved, amount):
     }
 
 
-def _enqueue_write_and_ack(op, params):
+def _enqueue_write_and_ack(request, params):
     """Hand a gate-passed write to the timing layer and acknowledge it -
     the single tail every write op shares (doc 05 §3, §4.6).
 
-    Mint an opaque handle, enqueue the action (deferred by the
-    action-delay window), and acknowledge at once with that handle. The
+    Enqueue the action (deferred by the action-delay window), and
+    acknowledge at once with the request's opaque handle. The
     executor (executor.py) drains the due action against the real
     backend (bitcoind / LND / the pinned mint), and the result registry
     surfaces the outcome on the petitioner's poll (doc 05 §4.8). A known
@@ -756,10 +779,10 @@ def _enqueue_write_and_ack(op, params):
     landed, hold_s) rather than inferring it later from the executed
     event's timestamp. Operator-side only; the petitioner sees just
     the received-ack."""
+    op, handle = request["op"], request["handle"]
     if timing.waiting_actions() >= MAX_WAITING_ACTIONS:
         audit.record("decision_refuse_busy", {"op": op, "waiting": MAX_WAITING_ACTIONS})
-        return _defer_rejection_and_ack(op)
-    handle = _new_handle()
+        return _defer_rejection_and_ack(request)
     try:
         ready_at = timing.enqueue_action(handle, op, params)
     except NotImplementedError:
@@ -775,12 +798,12 @@ def _enqueue_write_and_ack(op, params):
             "hold_s": round(ready_at - time.time(), 3),
         },
     )
-    return {"status": "received", "handle": handle}
+    return _received(request)
 
 
 # Uniform deferred-rejection payload. A gate-refused state-changing call
 # is deposited into the result registry under this body (kind="rejection")
-# once the rejection-delivery window elapses. It is the SAME shape the
+# when a failed payment would be. It is the SAME shape the
 # executor emits for a dispatched-but-failed action (executor.py's
 # {"status": "failed"}), so a policy refusal is indistinguishable at poll
 # from a genuine execution failure - and it is uniform across every gate
@@ -791,7 +814,7 @@ def _enqueue_write_and_ack(op, params):
 _REJECTION_PAYLOAD = {"status": "failed"}
 
 
-def _defer_rejection_and_ack(op):
+def _defer_rejection_and_ack(request):
     """Defer a gate refusal through the result registry and acknowledge
     it with the SAME {"status": "received", "handle": ...} shape a
     gate-passed write returns (§4.7, §4.8; GLOSSARY 'Recipient address
@@ -799,17 +822,16 @@ def _defer_rejection_and_ack(op):
 
     The point: a petitioner cannot tell at submit time - by response
     content OR by response timing - whether a state-changing call passed
-    its gates or was refused. Both paths mint an opaque handle and return
-    the received-ack, latency-normalized to the same step. The refusal
-    surfaces only later, on the petitioner's poll, after the
-    rejection-delivery window elapses (timing.py's rejection band, a
-    randomized 1h ± 30min in production, §4.7), when the executor's result
-    drainer deposits _REJECTION_PAYLOAD against the handle
-    (executor.deliver_due_results). This closes the probing oracle the
-    synchronous refusal used to be: an amount above a standing-approval
-    band, or a token off the registry, no longer refuses instantly and for
-    free - the outcome costs a delivery-window wait and carries no
-    submit-to-response timing correlation. The caller already audit-logged
+    its gates or was refused. Both paths return the received-ack with the
+    request's handle, latency-normalized to the same step. The refusal
+    surfaces only later, on the petitioner's poll, after both delays of a
+    payment (timing.py), when the executor's result drainer deposits
+    _REJECTION_PAYLOAD against the handle (executor.deliver_due_results).
+    This closes the probing oracle the synchronous refusal used to be: an
+    amount above a standing-approval band, or a token off the registry, no
+    longer refuses instantly and for free - the outcome costs the same
+    wait as a payment and carries no submit-to-response timing
+    correlation. The caller already audit-logged
     the specific gate (decision_refuse_* / decision_defer_hitl), which
     stays operator-side; this tail records only the deferral, its
     handle, and the ready_at the timing layer committed to (so the
@@ -817,18 +839,16 @@ def _defer_rejection_and_ack(op):
     pending-action handle, and see when the uniform failure becomes
     deliverable - doc 13). ready_at/hold_s never cross the gateway.
 
-    Production timing is blocked on sp-77lxs.3, so enqueue_result raises
-    NotImplementedError there - exactly as enqueue_action does on the pass
-    path (_enqueue_write_and_ack). The fallback is the SAME synchronous
+    Production timing is blocked on sp-77lxs.3, so enqueue_rejection
+    raises NotImplementedError there - exactly as enqueue_action does on
+    the pass path (_enqueue_write_and_ack). The fallback is the SAME synchronous
     refusal the pass path falls back to, so pass and refuse stay
     wire-identical in production too: both collapse to the uniform
     {"status": "refused"} until the timing layer is wired, never a
     received-vs-refused split that would re-open the channel."""
-    handle = _new_handle()
+    op, handle = request["op"], request["handle"]
     try:
-        ready_at = timing.enqueue_result(
-            handle, _REJECTION_PAYLOAD, kind="rejection"
-        )
+        ready_at = timing.enqueue_rejection(handle, _REJECTION_PAYLOAD)
     except NotImplementedError:
         audit.record("decision_refuse_timing_unavailable", {"op": op})
         return _REFUSED
@@ -841,7 +861,7 @@ def _defer_rejection_and_ack(op):
             "hold_s": round(ready_at - time.time(), 3),
         },
     )
-    return {"status": "received", "handle": handle}
+    return _received(request)
 
 
 def _handle_ecash_write(request):
@@ -891,7 +911,7 @@ def _handle_ecash_write(request):
                 "decision_refuse_denomination",
                 {"op": op, "requested_sats": amount},
             )
-            return _defer_rejection_and_ack(op)
+            return _defer_rejection_and_ack(request)
         ecash = _ecash()
         outstanding = ecash.outstanding_sats()
         allowance = ecash.allowance_sats()
@@ -915,18 +935,18 @@ def _handle_ecash_write(request):
                     "allowance_sats": allowance,
                 },
             )
-            return _defer_rejection_and_ack(op)
+            return _defer_rejection_and_ack(request)
     if not standing_approvals.matches(op, _ECASH_DESTINATION, amount):
         audit.record(
             "decision_defer_hitl",
             {"op": op, "reason": "no_standing_approval"},
         )
         _hitl_park(request)
-        return _defer_rejection_and_ack(op)
+        return _defer_rejection_and_ack(request)
     # Gates passed: hand the write to the timing layer + executor, which
     # drains it against the pinned mint + our LND (doc 07 §3; doc 05 §3,
     # §4.6, §4.8). Same enqueue-and-acknowledge tail every write shares.
-    return _enqueue_write_and_ack(op, _ecash_action_params(op, request))
+    return _enqueue_write_and_ack(request, _ecash_action_params(op, request))
 
 
 def _dispatch(request):
@@ -1028,15 +1048,33 @@ def _reply(handler, response, arrived):
     refusal, a "not yet" or a handle tells nothing, so it goes out.
 
     Status line, type and length, and no other header: the usual Server
-    and Date would name the software and tell the arbiter's clock."""
+    and Date would name the software and tell the arbiter's clock.
+
+    Nothing is written after the answer. A payment holds the log for as
+    long as the disk takes, the next request would wait for it, and its
+    answer would come late: the petitioner would see that somebody is
+    being paid."""
+    floor_s = handler.server.latency_target
     try:
         audit.record("disclosure", {"body": response})
         audit.flush()
+        # The operator's evidence: how long the pipeline worked, and how
+        # long the answer is held back. work_s varies by branch (a parse
+        # refusal is sub-millisecond, a write waits for the disk) while
+        # the petitioner sees whole steps. When work_s is above floor_s
+        # the petitioner has seen more than one step: a small leak, and a
+        # sign that floor_s should be larger here.
+        work_s = time.monotonic() - arrived
+        audit.record("latency_normalized", {
+            "floor_s": floor_s,
+            "work_s": round(work_s, 4),
+            "held_s": round(_until_the_next_step(arrived, floor_s), 4),
+        }, sync=False)
     except OSError as e:
         audit.complain(e)
         response = {"ok": _REFUSED, "result": _NOT_YET}.get(response["status"], response)
     body = json.dumps(response, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    latency = _wait_for_the_next_step(arrived, handler.server.latency_target)
+    time.sleep(_until_the_next_step(arrived, floor_s))
     try:
         handler.connection.settimeout(REQUEST_TIME_S)
         handler.send_response_only(200)
@@ -1047,30 +1085,22 @@ def _reply(handler, response, arrived):
     except OSError:
         pass  # the petitioner has hung up
     handler.close_connection = True
-    try:
-        audit.record("latency_normalized", latency, sync=False)
-    except OSError as e:
-        audit.complain(e)
 
 
-def _wait_for_the_next_step(arrived, floor_s):
-    """Latency-normalize one response: sleep until a whole number of
-    steps of floor_s has passed since the request arrived. Returns the
-    operator's evidence for the audit log: how long the pipeline worked
-    (work_s) and how long the response was held back (held_s).
-
-    work_s varies by branch (a parse refusal is sub-millisecond, a write
-    waits for the disk) while the petitioner sees whole steps. When
-    work_s is above floor_s the petitioner has seen more than one step: a
-    small leak, and a sign that floor_s should be larger here."""
+def _until_the_next_step(arrived, floor_s):
+    """Latency normalization: seconds until a whole number of steps of
+    floor_s has passed since the request arrived."""
     work_s = time.monotonic() - arrived
-    held_s = max(1, math.ceil(work_s / floor_s)) * floor_s - work_s
-    time.sleep(held_s)
-    return {
-        "floor_s": floor_s,
-        "work_s": round(work_s, 4),
-        "held_s": round(held_s, 4),
-    }
+    return max(1, math.ceil(work_s / floor_s)) * floor_s - work_s
+
+
+@contextmanager
+def _whole_steps(server):
+    """The same for work without an answer: the petitioner can have
+    another request waiting that would show how long it took."""
+    started = time.monotonic()
+    yield
+    time.sleep(_until_the_next_step(started, server.latency_target))
 
 
 def make_server(host=None, port=None, latency_target=None):
@@ -1115,6 +1145,7 @@ if __name__ == "__main__":
     # Smoke test: a gateway on an ephemeral port, asked over HTTP.
     import http.client
     import socket
+    import struct
     import tempfile
     import threading
     from pathlib import Path
@@ -1123,7 +1154,7 @@ if __name__ == "__main__":
     os.environ["DESTINATIONS_PATH"] = str(tmp / "destinations.yaml")
     os.environ["SPACER_STANDING_APPROVALS_PATH"] = str(tmp / "approvals.yaml")
     # Test mode: snapshots.seed_for_test (the read-path sub-test), the
-    # delays of 1-5 s and the short poll floor all need it.
+    # short delays and the short poll floor all need it.
     os.environ["SPACER_TIMING_MODE"] = "test"
     for name in ("SPACER_MODE", "SPACER_DENOMINATIONS", "SPACER_DENOMINATIONS_PATH"):
         os.environ.pop(name, None)
@@ -1194,8 +1225,10 @@ if __name__ == "__main__":
     ):
         ack, _ = ask(request)
         assert ack == {"status": "received", "handle": ack["handle"]}, ack
-        assert len(ack["handle"]) == 32, ack
+        assert _HANDLE.fullmatch(ack["handle"]), ack
         assert event in names() and names().count("decision_defer_rejection") == 1, names()
+        received = next(e["payload"] for e in events() if e["event"] == "request_received")
+        assert received == {**request, "handle": ack["handle"]}, received
         assert outcome(ack["handle"]) == {"status": "result", "result": {"status": "failed"}}
         # Every request is on disk before its reply.
         seen = names()
@@ -1207,10 +1240,34 @@ if __name__ == "__main__":
     (tmp / "approvals.yaml").write_text(
         f"approvals:\n  - op: manage_bitcoin\n    destination: {token}\n    max_amount_sats: 1000\n"
     )
-    ack, _ = ask({"op": "manage_bitcoin", "recipient_token": token.lower(), "amount_sats": 1000})
-    assert ack == {"status": "received", "handle": ack["handle"]}, ack
+    ours = {"op": "manage_bitcoin", "recipient_token": token.lower(), "amount_sats": 1000, "handle": "ab" * 16}
+    ack, _ = ask(ours)
+    assert ack == {"status": "received", "handle": "ab" * 16}, ack
     [(handle, op, params)] = timing.due_actions(now=time.time() + 60.0)
-    assert (handle, params["recipient_token"]) == (ack["handle"], token), params
+    assert (handle, params["recipient_token"]) == ("ab" * 16, token), params
+
+    # The same request again, and whatever else comes with its handle: the
+    # same answer, and nothing happens. Also when something breaks.
+    def again(errors):
+        for request in (ours, {**ours, "amount_sats": 1234}, {"op": "smoke_ping", "handle": handle}):
+            del seen[:]
+            assert ask(request)[0] == ack, request
+            assert "request_repeated" in seen and seen.count("gateway_error") == errors, seen
+            assert not {"action_enqueued", "decision_defer_rejection"} & set(seen), seen
+        assert timing.waiting_actions() == 1 and not timing.due_results(now=time.time() + 60.0)
+
+    seen, audit_record = [], audit.record
+    audit.record = lambda event, *a, **k: (seen.append(event), audit_record(event, *a, **k))
+    again(errors=0)
+
+    def cannot_write(event, *a, **k):
+        seen.append(event)
+        if event == "request_received":
+            raise OSError(28, "No space left on device")
+
+    audit.record = cannot_write
+    again(errors=1)
+    audit.record = audit_record
 
     # Nor does the disk tell them apart: each waits three times, for the
     # request, for its row and for the decision. An SD card is slow enough
@@ -1255,6 +1312,10 @@ if __name__ == "__main__":
         '{"op": "manage_bitcoin", "amount_sats": true}',
         '{"op": "manage_bitcoin", "amount_sats": 1e3}',
         '{"op": "poll", "handle": ["a"]}', "[" * 2000,
+        # The handle of a write is part of a path.
+        {"op": "smoke_ping", "handle": "../" + "a" * 29}, {"op": "smoke_ping", "handle": "A" * 32},
+        {"op": "smoke_ping", "handle": "a" * 33}, {"op": "smoke_ping", "handle": ""},
+        {"op": "smoke_ping", "handle": 10 ** 31},
         {"op": "poll", "handle": "x" * MAX_PLAIN_REQUEST_BYTES},
         {"op": "defund_ecash", "token": "x" * MAX_REQUEST_BYTES},
         {"op": "defund_ecash", "token": "x" * 9000, "more": 1},
@@ -1265,7 +1326,7 @@ if __name__ == "__main__":
     assert ask({"op": "query_balance"}, Origin="http://example.com")[0] == {"status": "refused"}
     # A big defund token is a proper request, but no big log entry.
     size = (tmp / "audit.log").stat().st_size
-    assert ask({"op": "defund_ecash", "token": "x" * 60000})[0]["status"] == "received"
+    assert ask({"op": "defund_ecash", "token": "x" * 60000, "handle": "cd" * 16})[0]["status"] == "received"
     assert (tmp / "audit.log").stat().st_size - size < 1500
 
     # Read path (doc 15): before the first refresh there is nothing to
@@ -1313,8 +1374,22 @@ if __name__ == "__main__":
     audit._append = full_disk
     assert ask({"op": "query_balance"})[0] == {"status": "refused"}
     assert ask({"op": "poll", "handle": "second_handle"})[0] == {"status": "not_yet"}
-    assert len(complaints) >= 8, complaints
+    assert len(complaints) == 7, complaints
     audit._append, audit.complain = real_append, real_complain
+
+    # Nothing waits for the disk once the answer is out. A payment may be
+    # using it, and the next request would start late.
+    order = []
+    audit._append = lambda lines, sync: (order.append(json.loads(lines.splitlines()[0])["event"]),
+                                         real_append(lines, sync))
+    end_headers = _Handler.end_headers
+    _Handler.end_headers = lambda self: (order.append("the answer"), end_headers(self))
+    for _ in range(3):
+        ask({"op": "query_balance"})
+    ask({"op": "poll", "handle": "another"})
+    assert order == ["request_received", "balance_served", "latency_normalized", "the answer"] * 3 + [
+        "request_received", "result_poll_unknown", "latency_normalized", "the answer"], order
+    audit._append, _Handler.end_headers = real_append, end_headers
 
     # Work that takes longer than one step is rounded up to the next.
     real_poll = results.poll
@@ -1348,6 +1423,32 @@ if __name__ == "__main__":
                 time.sleep(0.1)
             assert time.monotonic() - started < 3, "a dripping client was not cut off"
         assert ask(poll)[0] == {"status": "not_yet"}
+
+    # Whoever waits behind such a client sees whole steps, too, and not
+    # how long the disk took to write down that nothing came.
+    for start, breaks in ((b"POST / HTTP/1.0\r\n", False), (b"", True)):
+        arrivals = []
+        for disk_s in (0.0, STEP_S * 0.6):
+            audit._append = lambda lines, sync: (
+                time.sleep(disk_s if "request_timeout" in lines or "gateway_error" in lines else 0),
+                real_append(lines, sync),
+            )
+            with socket.create_connection(("127.0.0.1", port)) as s:
+                s.sendall(start)
+                if breaks:
+                    # Closing with this option on sends a reset.
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                started = time.monotonic()
+                time.sleep(0.02)
+                with socket.create_connection(("127.0.0.1", port)) as behind:
+                    behind.sendall(b"POST / HTTP/1.0\r\nContent-Length: %d\r\n\r\n%s" % (len(raw), raw))
+                    if breaks:
+                        s.close()
+                    assert behind.recv(65536)
+                    arrivals.append(time.monotonic() - started)
+        steps = (arrivals[1] - arrivals[0]) / STEP_S
+        assert abs(steps - round(steps)) < 0.25, (breaks, arrivals)
+    audit._append = real_append
     REQUEST_TIME_S = 10.0
     assert names().count("decision_refuse") >= 13, names()
 
