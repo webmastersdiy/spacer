@@ -161,6 +161,9 @@ def check_node():
         return
     yield OK, f"the node is on {network.current().name} and up to date"
     if mode != "onchain":
+        import lnd
+        if lnd._macaroon().name == "admin.macaroon":
+            yield LOOK, "the arbiter has LND's admin key and needs only a small one: see ops/README.md"
         problem = executor._node_problem("manage_lightning")
         yield (LOOK, f"no Lightning payment yet: {problem}") if problem else (OK, "it has an active channel")
     sats = snapshots._read_backend("query_balance")

@@ -162,9 +162,11 @@ def _parse_token(stdout):
 
 def _norm_mint_url(url):
     """A mint URL the way the wallet compares it: the host in small
-    letters, no slash at the end. The rest counts as it is spelled: one
-    host can serve several mints, each at a path of its own."""
-    scheme, _, rest = (url or "").strip().partition("://")
+    letters, no slash at the end. The rest counts as it is spelled, blanks
+    and a scheme in capitals included. If an address passed here that the
+    wallet takes for a second mint, the wallet would count its secrets
+    from 0 again there, and the mint would refuse them as used."""
+    scheme, _, rest = (url or "").partition("://")
     host, slash, path = rest.partition("/")
     return f"{scheme}://{host.lower()}{slash}{path}".rstrip("/")
 
@@ -349,25 +351,29 @@ def _pay_invoice(lnd, bolt11, amount_sats):
 def _execute_manage_bitcoin(handle, params):
     """manage_bitcoin (doc 05 §4.6): an on-chain payment to the
     registry-resolved address. The node runs coin selection, change
-    derivation, signing, and broadcast internally; only the txid
-    returns, and it stays operator-side: it would link the petitioner's
-    request to a public chain entry."""
+    derivation and signing. The txid stays operator-side: it would link
+    the petitioner's request to a public chain entry."""
     address, amount_sats = params["recipient_address"], params["amount_sats"]
-    if _on_lnd():
+    on_lnd = _on_lnd()
+    if on_lnd:
         import lnd as node
-        send = node.sendcoins
+        fee_sats, rate = node.estimatefee(address, amount_sats)
+        look_up = {}  # LND will show the handle as the payment's label
     else:
         import bitcoin as node
-        send = node.sendtoaddress
-    fee_sats, rate = node.estimatefee(address, amount_sats)
+        fee_sats, txid, transaction = node.prepare(address, amount_sats)
+        look_up = {"txid": txid}
     if fee_sats > max_onchain_fee_sats():
         raise NotSent(
             f"the network fee is {fee_sats} sats now, above the limit of "
             f"{max_onchain_fee_sats()} (SPACER_MAX_FEE_SATS)"
         )
-    _start(handle, "manage_bitcoin", params, expected_fee_sats=fee_sats)
+    _start(handle, "manage_bitcoin", params, expected_fee_sats=fee_sats, **look_up)
     try:
-        txid = send(address, amount_sats, rate, handle)
+        if on_lnd:
+            txid = node.sendcoins(address, amount_sats, rate, handle)
+        else:
+            node.broadcast(transaction)
     except node.Refused as e:
         raise NotSent(str(e))
     _afterwards(
@@ -375,12 +381,13 @@ def _execute_manage_bitcoin(handle, params):
         {"handle": handle, "amount_sats": amount_sats, "txid": txid},
     )
     _afterwards(registry.settle, params["recipient_token"], handle, txid)
-    _afterwards(_record_real_fee, node, handle, txid)
+    # LND chooses its coins when it sends. Only then its fee is sure.
+    _afterwards(_record_fee, handle, (lambda: node.paidfee(txid)) if on_lnd else (lambda: fee_sats))
     return {"status": "sent", "amount_sats": amount_sats}
 
 
-def _record_real_fee(node, handle, txid):
-    audit.record("onchain_fee_paid", {"handle": handle, "fee_sats": node.paidfee(txid)})
+def _record_fee(handle, fee_sats):
+    audit.record("onchain_fee_paid", {"handle": handle, "fee_sats": fee_sats()})
 
 
 def _execute_manage_lightning(handle, params):
@@ -923,11 +930,15 @@ case "$*" in
   getblockchaininfo) printf '{"chain":"signet","initialblockdownload":false}';;
   getbalance*) printf '0.00050000';;
   estimatesmartfee*) printf '{"feerate":0.00002000,"blocks":6}';;
-  walletcreatefundedpsbt*) printf '{"psbt":"x","fee":0.00000300,"changepos":0}';;
-  gettransaction*) printf '{"fee":-0.00000291}';;
-  *sendtoaddress*) echo "$*" >> "$FAKES/moved"
-    case "$*" in *locked*) echo "error code: -13" >&2; exit 13;; esac
-    printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';;
+  *' send '*) case "$*" in *locked*) echo "error code: -13" >&2; exit 13;; esac
+    printf '{"complete":true,"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","hex":"signed_%s"}' \\
+        "$(echo "$*" | sed 's/.*"\\(tb1[a-z]*\\)".*/\\1/')";;
+  testmempoolaccept*) printf '[{"allowed":true,"fees":{"base":0.%08d}}]' "$(cat "$FAKES/fee")";;
+  sendrawtransaction*) echo "$*" >> "$FAKES/moved"
+    case "$*" in
+      *gone*) echo "error code: -25" >&2; exit 25;;
+      *hangup*) echo "error: timeout" >&2; exit 1;;
+    esac;;
 esac
 """,
     }
@@ -1012,12 +1023,12 @@ esac
         assert reason in last("action_not_sent")["reason"], last("action_not_sent")
         return token
 
-    def unknown(op, params, real=None, reason=""):
-        """The same for one attempt to pay whose outcome nobody knows."""
+    def unknown(op, params, real=None, reason="", moves=1):
+        """The same for a payment whose outcome nobody knows."""
         before = len(lines("moved"))
         payload, token = run(op, params, real)
         assert payload == {"status": "unknown"}, payload
-        assert len(lines("moved")) == before + 1, (op, reason)
+        assert len(lines("moved")) == before + moves, (op, reason)
         assert reason in last("action_outcome_unknown")["reason"], last("action_outcome_unknown")
         return token
 
@@ -1056,20 +1067,24 @@ esac
         for url, same in (
             ("https://mint.example.test", True), ("https://Mint.Example.test/", True),
             ("https://mint.example.test/usd", False), ("http://mint.example.test", False), (None, False),
+            ("HTTPS://mint.example.test", False), ("https://mint.example.test ", False),
+            ("https://mint.example.test:443", False),
         ):
             assert (_norm_mint_url(url) == _norm_mint_url("https://mint.example.test")) is same, url
         assert _norm_mint_url("https://m.x/Bitcoin/") != _norm_mint_url("https://m.x/bitcoin")
 
         # --- on-chain, from bitcoind and from LND -------------------
         approve("manage_bitcoin", "manage_lightning", "fund_ecash", "defund_ecash")
-        for mode, txid, fee in (("onchain", "b" * 64, 291), ("lightning", "a" * 64, 430)):
+        for mode, txid, fee in (("onchain", "b" * 64, 282), ("lightning", "a" * 64, 430)):
             os.environ["SPACER_MODE"] = mode
             payload, token = run("manage_bitcoin", {"amount_sats": 2000}, "tb1qexample")
             assert payload == {"status": "sent", "amount_sats": 2000}, payload
             assert registry.lookup(token)[0] == "used"
             assert last("registry_settle")["consumed_by"] == txid
             assert last("onchain_fee_paid")["fee_sats"] == fee
-        assert "fee_rate=2.000 comment=handle_1" in "".join(lines("moved"))
+            # How to find it if its outcome gets lost: see ops/README.md.
+            assert last("action_started").get("txid", "b" * 64) == "b" * 64
+        assert "sendrawtransaction signed_tb1qexample" in lines("moved")
         assert "--sat_per_vbyte=3 --label=handle_2" in "".join(lines("moved"))
 
         # --- Lightning ----------------------------------------------
@@ -1178,7 +1193,12 @@ esac
             assert registry.lookup(token)[0] == "ok", "a payment that never was must not burn it"
             fails(op, {"amount_sats": sats}, real, token, reason=reason, moves=1)
         os.environ["SPACER_MODE"] = "onchain"
-        fails("manage_bitcoin", {"amount_sats": 500}, "tb1qlocked", reason="-13", moves=1)
+        fails("manage_bitcoin", {"amount_sats": 500}, "tb1qlocked", reason="-13")
+        token = fails("manage_bitcoin", {"amount_sats": 500}, "tb1qgone", reason="-25", moves=1)
+        assert registry.lookup(token)[0] == "ok"
+        (work / "fee").write_text("900001")
+        fails("manage_bitcoin", {"amount_sats": 500}, "tb1q", reason="SPACER_MAX_FEE_SATS")
+        (work / "fee").write_text("282")
         os.environ["SPACER_MODE"] = "ecash"
         fails("defund_ecash", {"token": "cashuBspent"}, reason="already spent", moves=1)
         assert _look_at is None
@@ -1187,6 +1207,12 @@ esac
         token = unknown("manage_lightning", {"amount_sats": 1000}, "lntbs1000n1phangup",
                         reason="Unavailable")
         assert registry.lookup(token)[0] == "used"
+        os.environ["SPACER_MODE"] = "onchain"
+        import bitcoin
+        bitcoin._PAUSES_S = (0, 0, 0)
+        token = unknown("manage_bitcoin", {"amount_sats": 500}, "tb1qhangup", reason="timeout", moves=3)
+        assert registry.lookup(token)[0] == "used" and last("action_started")["txid"] == "b" * 64
+        os.environ["SPACER_MODE"] = "ecash"
         unknown("defund_ecash", {"token": "cashuBsilence"}, reason="timeout")
         spent = ecash.outstanding_sats()
         (work / "no_coins").touch()

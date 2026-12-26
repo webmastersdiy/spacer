@@ -68,12 +68,19 @@ words = [a for a in args if not a.startswith("-")]
 if conf.get("down"):
     sys.stderr.write("error: could not connect to the server\n"); sys.exit(1)
 
-def pay(what, sats, to):
+def refuse():
     if conf.get("refuses"):
         sys.stderr.write(conf["refuses"][1] + "\n"); sys.exit(conf["refuses"][0])
-    with open(here / "payments.log", "a") as f:
-        f.write(json.dumps({{"what": what, "sats": sats, "to": to}}) + "\n")
-        f.flush(); os.fsync(f.fileno())
+
+def pay(what, sats, to, **more):
+    refuse()
+    line = json.dumps({{"what": what, "sats": sats, "to": to, **more}}) + "\n"
+    log = here / "payments.log"
+    # The same transaction again is the same payment.
+    if "txid" not in more or not log.exists() or line not in log.read_text():
+        with open(log, "a") as f:
+            f.write(line)
+            f.flush(); os.fsync(f.fileno())
     time.sleep(conf.get("answer_delay_s", 0))
     if conf.get("fail_after_paying"):
         sys.stderr.write("rpc error: code = Unavailable desc = transport is closing\n"); sys.exit(1)
@@ -95,7 +102,6 @@ def btc(sats):
     return "%d.%08d" % divmod(sats, 10 ** 8)
 
 if me == "bitcoin-cli":
-    named = dict(a.split("=", 1) for a in words[1:] if "=" in a)
     if words[0] == "getblockchaininfo":
         print(json.dumps({{"chain": conf.get("chain", "signet"), "blocks": 100, "headers": 100,
                           "initialblockdownload": conf.get("syncing", False)}}))
@@ -103,14 +109,18 @@ if me == "bitcoin-cli":
         print(btc(conf.get("wallet_sats", 50000)))
     elif words[0] == "estimatesmartfee":
         print('{{"feerate": 0.00002000, "blocks": 6}}')
-    elif words[0] == "walletcreatefundedpsbt":
-        print('{{"psbt": "cHNidP8", "changepos": 0, "fee": ' + btc(conf.get("fee_sat", 200)) + '}}')
-    elif words[0] == "gettransaction":
-        print('{{"fee": -' + btc(conf.get("fee_sat", 200)) + '}}')
-    elif words[0] == "sendtoaddress":
-        to = named.get("address") or words[1]
-        amount = named.get("amount") or words[2]
-        pay("onchain", round(float(amount) * 10 ** 8), to); print("ab" * 32)
+    elif words[0] == "send":
+        if conf.get("wallet_locked"):
+            sys.stderr.write("error code: -13\n"); sys.exit(13)
+        (to, amount), = json.loads(opt("outputs"))[0].items()
+        txid = os.urandom(32).hex()
+        made = {{"to": to, "sats": round(float(amount) * 10 ** 8), "txid": txid}}
+        print(json.dumps({{"complete": True, "txid": txid, "hex": json.dumps(made).encode().hex()}}))
+    elif words[0] == "testmempoolaccept":
+        print('[{{"allowed": true, "fees": {{"base": ' + btc(conf.get("fee_sat", 200)) + '}}}}]')
+    elif words[0] == "sendrawtransaction":
+        made = json.loads(bytes.fromhex(words[1]))
+        pay("onchain", made["sats"], made["to"], txid=made["txid"]); print(made["txid"])
     else:
         sys.exit("fake bitcoin-cli: unknown " + words[0])
 elif me == "lncli":
@@ -415,7 +425,10 @@ def good_day_with_bitcoind(rig):
     token = r.register(ADDRESS_A)
     r.start()
     assert r.outcome(r.send_bitcoin(token, 2000)) == {"status": "sent", "amount_sats": 2000}
-    assert r.payments() == [{"what": "onchain", "sats": 2000, "to": ADDRESS_A}], r.payments()
+    (paid,) = r.payments()
+    assert (paid["what"], paid["sats"], paid["to"]) == ("onchain", 2000, ADDRESS_A), paid
+    # A power cut would have left this in the log, to look for.
+    assert r.events("action_started")[0]["payload"]["txid"] == paid["txid"]
 
 
 @case
@@ -523,7 +536,7 @@ def power_cut_with_a_second_payment_waiting(rig):
 @case
 def node_answers_too_late(rig):
     """A payment with no answer in time counts as made: no second try."""
-    r = rig(BITCOIN_CLI_TIMEOUT_S=2)
+    r = rig(mode="lightning", LNCLI_TIMEOUT_S=2)
     token = r.register(ADDRESS_A)
     r.node(answer_delay_s=6)
     r.start()
@@ -532,6 +545,21 @@ def node_answers_too_late(rig):
     assert r.outcome(r.send_bitcoin(token))["status"] == "failed"
     assert len(r.payments()) == 1, f"paid {len(r.payments())} times"
     assert r.events("action_outcome_unknown"), "the operator is not told to check"
+
+
+@case
+def lost_answer_from_bitcoind(rig):
+    """The same transaction goes out again until bitcoind answers. It pays once."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.node(fail_after_paying=True)
+    r.start()
+    handle = r.send_bitcoin(token)
+    r.until(lambda: r.payments(), 30, "the payment")
+    r.node()
+    assert r.outcome(handle)["status"] == "sent"
+    assert len(r.payments()) == 1, r.payments()
+    assert len(r.calls("bitcoin-cli", "sendrawtransaction")) == 2
 
 
 @case
@@ -666,7 +694,20 @@ def _refused_by_the_node(rig, mode, exit_code, text):
 @case
 def bitcoind_says_no(rig):
     """After a clear no from bitcoind the destination can be used again."""
-    _refused_by_the_node(rig, "onchain", 6, "Insufficient funds")
+    _refused_by_the_node(rig, "onchain", 25, "bad-txns-inputs-missingorspent")
+
+
+@case
+def bitcoind_wallet_is_locked(rig):
+    """A locked wallet makes no payment, and the destination can be used again."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.node(wallet_locked=True)
+    r.start()
+    assert r.outcome(r.send_bitcoin(token))["status"] == "failed"
+    assert not r.events("action_started")
+    r.node()
+    assert r.outcome(r.send_bitcoin(token))["status"] == "sent"
 
 
 @case
@@ -1158,7 +1199,7 @@ def host_check(rig):
              systemctl="disabled", vcgencmd="throttled=0x50005", findmnt="/dev/mmcblk0p2")
     with open(units / "spacer-arbiter.service", "a") as f:
         f.write("# of last month\n")
-    r.env["ARBITER_LATENCY_S"] = "0.000001"
+    r.env.update(ARBITER_LATENCY_S="0.000001", LNCLI_MACAROON="/srv/lnd/admin.macaroon")
     bad = check("ecash")
     for said in ("log in here and reach the gateway's port: petitioner. ", "low voltage", "on an SD card",
                  "spacer-arbiter.service does not start", "set ARBITER_LATENCY_S to 0.5"):
@@ -1166,6 +1207,9 @@ def host_check(rig):
     for said in ('manage_bitcoin SENDING ended as "unknown"', "1,003 sats went to the mint", "last try 2026-12-25"):
         assert said in bad.stdout, bad.stdout
     assert "FUNDING" not in bad.stdout, bad.stdout
+    # The node's key is looked at when the node itself is fine.
+    r.node()
+    assert "admin key" in check("lightning").stdout and "admin key" not in good.stdout
     assert bad.returncode == 1 and bad.stdout.count("\nFIX") == 7, bad.stdout + bad.stderr
     for problem in ("not signet", "max_amount_sats", "chmod 700", "not version", "mint does not answer",
                     "clock is not set", "spacer-arbiter.service is not from this version"):

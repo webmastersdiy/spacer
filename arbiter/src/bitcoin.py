@@ -18,12 +18,12 @@ they would need to read the wrapper too and convince themselves the
 two layers compose without surprises.
 
 Hide-secrets discipline (§4.2 + Hide secrets glossary entry): coin
-selection and signing happen inside bitcoind itself. The send path
-here is sendtoaddress, which runs build / sign / broadcast as one
-RPC and returns only the resulting txid. Descriptors, change
-addresses, the selected UTXO set, and any PSBT bitcoind constructs
-during signing never reach this module's caller, so they cannot
-leak through the privacy gateway downstream.
+selection and signing happen inside bitcoind itself. A payment takes
+two steps here: prepare() has bitcoind make and sign a transaction, so
+that its fee and its txid are known before anything moves, and
+broadcast() sends exactly that one. The signed transaction shows our
+coins and our change address. It passes through the executor and
+appears nowhere else.
 
 Read-only return values (chain info, balance) DO surface here as
 plain dicts and Decimals; the privacy gateway is responsible for
@@ -41,6 +41,7 @@ Stdlib only.
 import json
 import os
 import subprocess
+import time
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 
@@ -65,15 +66,21 @@ DEFAULT_TIMEOUT_S = 30.0
 
 # Fees are chosen so that a transaction confirms in about an hour.
 FEE_TARGET_BLOCKS = 6
-# In sat/vB. The node's estimates go lower, but its wallet refuses to
-# send for less (-mintxfee).
+# In sat/vB. The node's estimates go lower, but its wallet makes no
+# transaction for less (-mintxfee).
 LOWEST_FEE_RATE = Decimal(1)
 
 _SATS_PER_BTC = 100_000_000
 
-# bitcoin-cli's exit codes for a send that the wallet refused: not
-# enough money or no usable fee (6), wallet locked (13).
-_REFUSED = (6, 13)
+# bitcoin-cli's exit codes for a transaction that the node does not
+# take: its coins are gone (25), or it breaks a rule (26).
+_REFUSED = (25, 26)
+# What it says when our user may not make this call (rpcwhitelist).
+_FORBIDDEN = "HTTP error 403"
+_IN_A_BLOCK_ALREADY = 27
+# When the answer to a payment does not come, it is sent again after
+# these pauses.
+_PAUSES_S = (0, 2, 10)
 
 
 class BitcoinError(Exception):
@@ -91,8 +98,7 @@ class BitcoinError(Exception):
 
 
 class Refused(BitcoinError):
-    """The wallet said no before it made a transaction. So nothing was
-    sent."""
+    """The node said no to a transaction. So nothing was sent."""
 
 
 def _bin_path():
@@ -153,7 +159,7 @@ def _run(*args):
         # verbatim.
         raise BitcoinError(
             f"bitcoin-cli exited {result.returncode}: "
-            f"{result.stderr.strip()[:200]}",
+            f"{' '.join(result.stderr.split())[:200]}",
             result.returncode,
         )
     return result.stdout
@@ -218,6 +224,9 @@ def not_ready():
         return "the node is still downloading blocks"
     if _feerate() is None:
         return "the node has no fee estimate yet"
+    # Raises if there is no wallet. After a restart, bitcoind loads only
+    # those that were created with load_on_startup.
+    getbalance()
     return None
 
 
@@ -234,98 +243,63 @@ def _btc(amount_sats):
     return "{}.{:08d}".format(sats // _SATS_PER_BTC, sats % _SATS_PER_BTC)
 
 
-def estimatefee(address, amount_sats):
-    """What sending amount_sats to address would cost right now:
-    (fee in sats, fee rate in sat/vB). Nothing is sent, signed or
-    reserved. Raises BitcoinError if the wallet cannot pay the amount
-    plus the fee, or if the node has no fee estimate yet.
+def prepare(address, amount_sats):
+    """Make and sign a payment without sending it. Returns (fee in sats,
+    txid, transaction). Raises BitcoinError if the wallet is locked or
+    cannot pay the amount plus the fee, if the node has no fee estimate,
+    or if it would not pass this transaction on.
 
-    walletcreatefundedpsbt also returns a PSBT with our coins in it;
-    only its fee leaves this function."""
+    The wallet picks its coins at random. So only this transaction is
+    sure to cost this fee: it has to go out, not another one for the same
+    amount.
+
+    address is the real one, already resolved from the petitioner's token
+    by the recipient address registry (§4.7). The transaction shows our
+    coins and our change address. It goes to broadcast() and nowhere
+    else, not even into the audit log (§4.2, GLOSSARY 'Hide secrets')."""
     feerate = _feerate()
     if feerate is None:
         raise BitcoinError("the node has no fee estimate yet")
     # BTC per 1000 vB -> sat/vB, rounded up to the three decimals that
     # bitcoin-cli accepts.
     rate = (feerate * _SATS_PER_BTC / 1000).quantize(Decimal("0.001"), ROUND_CEILING)
-    rate = max(rate, LOWEST_FEE_RATE)
-    draft = _run_json(
-        "walletcreatefundedpsbt",
-        "[]",
-        json.dumps([{address: _btc(amount_sats)}]),
-        0,
-        json.dumps({"fee_rate": str(rate)}),
+    made = _run_json(
+        "-named", "send",
+        f"outputs={json.dumps([{address: _btc(amount_sats)}])}",
+        f"fee_rate={max(rate, LOWEST_FEE_RATE)}",
+        'options={"add_to_wallet": false}',
     )
-    return int(draft["fee"] * _SATS_PER_BTC), rate
+    if not made.get("complete"):
+        raise BitcoinError("the wallet cannot sign this alone")
+    verdict = _run_json("testmempoolaccept", json.dumps([made["hex"]]))[0]
+    if not verdict["allowed"]:
+        raise BitcoinError(f"the node would refuse it: {verdict.get('reject-reason')}")
+    return int(verdict["fees"]["base"] * _SATS_PER_BTC), made["txid"], made["hex"]
 
 
-# State-changing RPCs. These are gated by the recipient address
-# registry upstream in the gateway: the gateway resolves the
-# petitioner's recipient_token to a real address before dispatch
-# reaches this module, so the address arg is always operator-approved
-# by construction (§4.7).
+# State-changing RPC. The gateway has let the payment pass, and the
+# executor has checked its fee.
 
-def sendtoaddress(address, amount_sats, sat_per_vbyte, comment):
-    """Send amount_sats to address. Returns the txid (64-char hex).
+def broadcast(transaction):
+    """Send a payment that prepare() made. When the answer does not come,
+    send it again: the same transaction cannot pay twice.
 
-    bitcoind performs the entire transaction lifecycle internally:
-    coin selection from the wallet's UTXO set, change-address
-    derivation, signing with the wallet's keys, and broadcast to
-    the P2P network. The only return value is a single txid.
-
-    Per §4.2 and the Hide secrets glossary entry, this matches the
-    arbiter's discipline at the bitcoind boundary: the PSBT, the
-    descriptor, the change address, and the selected UTXO set that
-    bitcoind constructs during signing never reach this module's
-    caller, so they cannot leak through the privacy gateway. A
-    reviewer can confirm by reading bitcoin-cli's man page that
-    sendtoaddress's return shape is just a txid string.
-
-    Caller responsibility:
-    - address is the **real** Bitcoin address, already resolved
-      from the petitioner's token by the recipient address
-      registry (sp-77lxs.13; §4.7 - the registry IS the
-      destination gate). The AI never reaches this function
-      directly: an inbound state-changing call goes through the
-      gateway's recipient-token resolution against the registry
-      and the timing layer's action-delay queue before the
-      executor calls into here.
-    - amount_sats is an integer number of satoshis.
-    - sat_per_vbyte is the rate estimatefee() returned, after the
-      caller checked its fee. Without it the wallet would pick a rate
-      of its own, up to 0.1 BTC per transaction.
-    - comment stays in our own wallet. `bitcoin-cli listtransactions`
-      shows it, so a send whose answer got lost can be found again.
-
-    Refused means that nothing was sent. Any other BitcoinError does
-    not prove that: the answer can get lost after the broadcast. The
-    caller must not send again.
-    """
-    try:
-        txid = _run(
-            "-named", "sendtoaddress",
-            f"address={address}",
-            f"amount={_btc(amount_sats)}",
-            f"fee_rate={sat_per_vbyte}",
-            f"comment={comment}",
-        ).strip()
-    except BitcoinError as e:
-        if e.exit_code in _REFUSED:
-            raise Refused(str(e), e.exit_code) from None
-        raise
-    # Defense-in-depth shape check: bitcoin-cli should print exactly
-    # the txid (64 lowercase hex chars). Any deviation means we got
-    # a different output and a downstream caller would mis-audit.
-    if len(txid) != 64 or any(c not in "0123456789abcdef" for c in txid):
-        raise BitcoinError(f"unexpected sendtoaddress output: {txid!r}")
-    return txid
-
-
-def paidfee(txid):
-    """The fee in sats that a payment of our own really cost. The wallet
-    chooses the coins anew when it sends, so that can differ from what
-    estimatefee() said."""
-    return int(-_run_json("gettransaction", txid)["fee"] * _SATS_PER_BTC)
+    Refused means that nothing was sent. Any other BitcoinError does not
+    prove that. Then `bitcoin-cli gettransaction <txid>` tells."""
+    unclear = None
+    for pause_s in _PAUSES_S:
+        time.sleep(pause_s)
+        try:
+            _run("sendrawtransaction", transaction)
+            return
+        except BitcoinError as e:
+            if e.exit_code == _IN_A_BLOCK_ALREADY:
+                return
+            # After an unclear answer, a refusal proves nothing.
+            if unclear is None and (e.exit_code in _REFUSED or _FORBIDDEN in str(e)):
+                raise Refused(str(e), e.exit_code) from None
+            unclear = e
+    raise unclear
 
 
 if __name__ == "__main__":
@@ -361,15 +335,18 @@ case "$1" in
   estimatesmartfee)
     cat {work}/feerate
     ;;
-  walletcreatefundedpsbt)
-    printf '{{"psbt":"cHNidP8BA","fee":0.00000283,"changepos":1}}'
-    ;;
   -named)
-    [ -e {work}/exit_code ] && {{ echo "error message:" >&2; exit "$(cat {work}/exit_code)"; }}
-    printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+    cat {work}/made
     ;;
-  gettransaction)
-    printf '{{"amount":-0.00050000,"fee":-0.00000291,"txid":"%s"}}' "$2"
+  testmempoolaccept)
+    cat {work}/verdict
+    ;;
+  sendrawtransaction)
+    # Each line of this file is the answer to one call: exit code, text.
+    read -r code says < {work}/answers
+    sed 1d {work}/answers > {work}/rest && mv {work}/rest {work}/answers
+    [ "$code" = 0 ] || echo "$says" >&2
+    exit "$code"
     ;;
   failboom)
     echo "wallet is locked" >&2
@@ -377,9 +354,6 @@ case "$1" in
     ;;
   notjson)
     printf '<<<not json>>>'
-    ;;
-  badtxid)
-    printf 'not_a_real_txid'
     ;;
   slow)
     sleep 5
@@ -414,25 +388,49 @@ esac
         assert _btc(12_345) == "0.00012345"
         assert _btc(250_000_001) == "2.50000001"
 
-        # The fee, in sats, and the rate that it was computed with.
+        # A payment is made without being sent. Its fee and txid are
+        # known then.
         good_addr = "tb1qexampleaddressexampleaddressexample0"
-        fee_sats, rate = estimatefee(good_addr, 50_000)
-        assert (fee_sats, str(rate)) == (283, "2.001"), (fee_sats, rate)
-
-        # Send returns the txid; the argv check is at the end.
-        txid = sendtoaddress(good_addr, 50_000, rate, "handle1")
-        assert txid == "0123456789abcdef" * 4, txid
-        assert paidfee(txid) == 291
-
-        # A refusal is not the same as an answer that got lost.
-        for code, expected in ((6, Refused), (13, Refused), (1, BitcoinError), (28, BitcoinError)):
-            (work / "exit_code").write_text(str(code))
+        made, verdict = {"complete": True, "txid": "ab" * 32, "hex": "02ff"}, {"allowed": True, "fees": {"base": 0}}
+        (work / "made").write_text(json.dumps(made))
+        (work / "verdict").write_text('[{"allowed":true,"fees":{"base":0.00000283}}]')
+        assert prepare(good_addr, 50_000) == (283, "ab" * 32, "02ff")
+        for file, text, reason in (
+            ("made", {**made, "complete": False}, "sign"),
+            ("verdict", [{"allowed": False, "reject-reason": "min relay fee not met"}], "min relay"),
+        ):
+            before = (work / file).read_text()
+            (work / file).write_text(json.dumps(text))
             try:
-                sendtoaddress(good_addr, 50_000, rate, "handle1")
+                prepare(good_addr, 50_000)
                 raise AssertionError("must raise")
             except BitcoinError as e:
-                assert type(e) is expected, (code, e)
-        (work / "exit_code").unlink()
+                assert reason in str(e), e
+            (work / file).write_text(before)
+
+        # The same transaction goes out until there is an answer. A
+        # refusal counts only if it is the first one.
+        _PAUSES_S = (0, 0, 0)
+        for answers, expected, calls in (
+            ("0", None, 1),
+            ("28 warming up\n1 no connection\n0", None, 3),
+            ("1 timeout\n27 in a block", None, 2),
+            ("25 coins are gone", Refused, 1),
+            ("26 a rule", Refused, 1),
+            ("1 error: server returned HTTP error 403", Refused, 1),
+            ("1 timeout\n25 gone\n26 a rule", BitcoinError, 3),
+            ("1 timeout\n1 timeout\n1 timeout", BitcoinError, 3),
+        ):
+            (work / "answers").write_text(answers + "\n")
+            argv_log.write_text("")
+            try:
+                broadcast("02ff")
+                outcome = None
+            except BitcoinError as e:
+                outcome = type(e)
+            sent = argv_log.read_text().splitlines()
+            assert outcome is expected and len(sent) == calls, (answers, outcome, sent)
+            assert all(line.endswith(" sendrawtransaction 02ff") for line in sent), sent
 
         # Ready only on the configured network, and with an estimate.
         assert not_ready() is None
@@ -445,8 +443,8 @@ esac
         # An estimate that the node's own wallet would refuse.
         (work / "feerate").write_text('{"feerate":0.00000170,"blocks":6}')
         assert not_ready() is None
-        assert estimatefee(good_addr, 50_000)[1] == 1
-        assert '{"fee_rate": "1"}' in argv_log.read_text()
+        prepare(good_addr, 50_000)
+        assert " fee_rate=1 " in argv_log.read_text()
 
         # Non-zero exit becomes BitcoinError. The stderr fragment is
         # captured for audit but truncated to discourage echoing.
@@ -464,28 +462,6 @@ esac
         except BitcoinError:
             raised = True
         assert raised, "bad JSON must raise"
-
-        # sendtoaddress shape-checks the returned txid; build a
-        # second fake that returns a bogus txid so we exercise the
-        # shape check rather than the happy path.
-        fake2 = work / "bitcoin-cli-bogus"
-        fake2.write_text(
-            "#!/bin/sh\n"
-            "case \"$1\" in -datadir=*) shift;; esac\n"
-            "case \"$1\" in\n"
-            "  -named) printf 'not_a_real_txid';;\n"
-            "  *) exit 64;;\n"
-            "esac\n"
-        )
-        fake2.chmod(0o755)
-        os.environ["BITCOIN_CLI_BIN"] = str(fake2)
-        raised = False
-        try:
-            sendtoaddress(good_addr, 50_000, rate, "handle1")
-        except BitcoinError as e:
-            raised = "unexpected sendtoaddress output" in str(e)
-        assert raised, "malformed txid output must raise"
-        os.environ["BITCOIN_CLI_BIN"] = str(fake)
 
         # Timeout: the fake sleeps 5s; the cap is 1s.
         os.environ["BITCOIN_CLI_TIMEOUT_S"] = "1"
@@ -506,17 +482,15 @@ esac
         assert raised, "missing binary must raise"
         os.environ["BITCOIN_CLI_BIN"] = str(fake)
 
-        # Argv assertion: -datadir was passed exactly once per call,
-        # and downstream args (rpc name, address, amount) propagated
-        # in the right order without shell expansion.
-        argv = argv_log.read_text()
-        assert "-datadir=" in argv, argv
-        assert "getblockchaininfo" in argv, argv
+        # Argv assertion: -datadir comes first, and address, amount and
+        # fee rate propagate without shell expansion.
+        (work / "feerate").write_text('{"feerate":0.00002001,"blocks":6}')
+        argv_log.write_text("")
+        prepare(good_addr, 50_000)
         assert (
-            f"-named sendtoaddress address={good_addr} amount=0.00050000 fee_rate=2.001"
-            in argv
-        ), argv
-        assert f'[{{"{good_addr}": "0.00050000"}}] 0 {{"fee_rate": "2.001"}}' in argv, argv
+            f'-datadir={work} -named send outputs=[{{"{good_addr}": "0.00050000"}}] '
+            'fee_rate=2.001 options={"add_to_wallet": false}\n'
+        ) in argv_log.read_text(), argv_log.read_text()
 
         print(f"OK: bitcoin-cli wrapper round-trips at {work}")
     finally:

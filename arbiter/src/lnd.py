@@ -62,7 +62,7 @@ import network
 _ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BIN = _ROOT / "bin" / "lncli"
 DEFAULT_TLS_CERT = _ROOT / "lnd" / "tls.cert"
-DEFAULT_MACAROON = _ROOT / "lnd" / "admin.macaroon"
+DEFAULT_MACAROON = _ROOT / "lnd" / "arbiter.macaroon"
 DEFAULT_RPCSERVER = "localhost:10009"
 
 # Hard cap on lncli wall time. lncli is local IPC against a
@@ -80,9 +80,11 @@ DEFAULT_TIMEOUT_S = 60.0
 FEE_TARGET_BLOCKS = 6
 
 # What LND says when it refuses a payment before anything has left. The
-# first one also stands for the reserve that it keeps for its channels.
+# first one also stands for the reserve that it keeps for its channels,
+# the second means that our macaroon is not for this call.
 _REFUSED = (
     "insufficient funds",
+    "permission denied",
     "fee preference too low",
     "self-payments not allowed",
     "invoice expired",
@@ -120,7 +122,8 @@ def _tls_cert():
 
 
 def _macaroon():
-    """Resolve the lnd admin macaroon path. Env override LNCLI_MACAROON
+    """Resolve the path of our macaroon, LND's key for the calls below
+    and no others (ops/README.md). Env override LNCLI_MACAROON
     takes precedence, else DEFAULT_MACAROON."""
     return Path(os.environ.get("LNCLI_MACAROON", DEFAULT_MACAROON))
 
@@ -535,6 +538,7 @@ case "$1" in
     case "$*" in
       *poor*) echo "[lncli] rpc error: code = Unknown desc = insufficient funds available to construct transaction" >&2; exit 1;;
       *lost*) echo "[lncli] rpc error: code = Unavailable" >&2; exit 1;;
+      *notallowed*) echo "[lncli] rpc error: code = Unknown desc = permission denied" >&2; exit 1;;
     esac
     printf '{{"txid":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}'
     ;;
@@ -632,6 +636,7 @@ esac
         for call, expected in (
             (lambda: sendcoins("poor", good_amt, 3, "h"), Refused),
             (lambda: sendcoins("lost", good_amt, 3, "h"), LndError),
+            (lambda: sendcoins("notallowed", good_amt, 3, "h"), Refused),
             (lambda: payinvoice("lntb1pourown", 10), Refused),
             (lambda: payinvoice("lntb1phangup", 10), LndError),
         ):

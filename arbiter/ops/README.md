@@ -36,6 +36,46 @@ signet, and eCash that is out there, mean nothing on mainnet.
 Which files `config/` can hold: `../config/README.md`. Without any, every
 payment is refused.
 
+### The node's key
+
+With LND's `admin.macaroon`, a bug in the arbiter could also close
+channels. Give it a key for the calls that it makes and no others:
+
+```sh
+mkdir -p ~/arbiter/lnd
+lncli bakemacaroon --save_to ~/arbiter/lnd/arbiter.macaroon \
+    uri:/lnrpc.Lightning/{GetInfo,WalletBalance,ListChannels,EstimateFee} \
+    uri:/lnrpc.Lightning/{SendCoins,GetTransactions,DecodePayReq,LookupInvoice} \
+    uri:/lnrpc.Lightning/AddInvoice uri:/routerrpc.Router/SendPaymentV2
+```
+
+For bitcoind the same is a user of its own. `rpcauth.py arbiter` (in the
+download, below `share/`) makes its password and the first of these lines
+for the node's `bitcoin.conf`:
+
+```
+rpcauth=arbiter:<salt>$<hash>
+rpcwhitelist=arbiter:getblockchaininfo,getbalance,estimatesmartfee,send,testmempoolaccept,sendrawtransaction
+# Without this, nobody else may do anything any more, you and LND included.
+rpcwhitelistdefault=0
+```
+
+And this is `~/arbiter/bitcoin/bitcoin.conf`, mode 600, the arbiter's way
+in (on signet with `signet=1` in front):
+
+```
+rpcuser=arbiter
+rpcpassword=<password>
+rpcwallet=<wallet>
+```
+
+- Create the wallet with `load_on_startup=true`, or no payment is made
+  after a reboot until somebody loads it. One with a passphrase is locked
+  then, and payments fail until it is unlocked.
+- Leave `privatebroadcast` off. With it, the wallet does not know about a
+  payment until the network sends it back, and could spend the same coins
+  a second time. To hide your address, run the node behind Tor.
+
 ### Start it with the computer (systemd)
 
 ```sh
@@ -72,7 +112,7 @@ audit log has the details.
 
 | Action | Where to look | And then |
 |---|---|---|
-| `manage_bitcoin` | The node's own list; the payment has the handle as its label: `lncli listchaintxns`, or `bitcoin-cli listtransactions` | If it is not there, nothing was paid. Register the destination again |
+| `manage_bitcoin` | With bitcoind: `bitcoin-cli gettransaction <txid>`, the txid is in `action_started`. With LND: `lncli listchaintxns`, the handle is the payment's label | If it is not there, not after the next block either, nothing was paid. Register the destination again |
 | `manage_lightning` | `lncli trackpayment --json <payment_hash>` | `IN_FLIGHT` can take days: wait. `FAILED`, or no such payment: register the invoice again |
 | `fund_ecash` | Stop the arbiter, `bin/recover-ecash <handle>` | It fetches the coins, or says how to look up whether the mint was paid. If it was not, raise the allowance by that amount: the ledger goes on counting it |
 | `defund_ecash` | Stop the arbiter, `bin/recover-ecash own` | It fetches what the mint has issued. 0 sats: the token still belongs to the petitioner |

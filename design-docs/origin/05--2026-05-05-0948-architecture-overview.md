@@ -112,7 +112,7 @@ Per request, in order: [pseudonymize](../../GLOSSARY.md#pseudonymize-identifier-
 
 ### 4.2 Bitcoin client access (primary surface)
 
-The onchain (default) mode's backend: `bitcoin-cli` against the [local bitcoind](../../GLOSSARY.md#local-bitcoind) under `spacer/arbiter/bitcoin/`, via `arbiter/src/bitcoin.py` (stdlib subprocess, no shell, four RPCs; full detail in `02--2026-05-02-1602-bitcoind-mutinynet-test-flow.md` §6). `query_balance` is fed from here - the snapshot refresh sweep (doc 15, §4.1) runs `getbalance()`, a BTC Decimal scaled to integer sats, on the drainer clock; the request path serves the stored row - and `manage_bitcoin` dispatches through `sendtoaddress` via the §4.6 executor. Coin selection and signing stay inside bitcoind; PSBTs never leave ([hide secrets](../../GLOSSARY.md#hide-secrets)).
+The onchain (default) mode's backend: `bitcoin-cli` against the [local bitcoind](../../GLOSSARY.md#local-bitcoind) under `spacer/arbiter/bitcoin/`, via `arbiter/src/bitcoin.py` (stdlib subprocess, no shell, six RPCs; full detail in `02--2026-05-02-1602-bitcoind-mutinynet-test-flow.md` §6). `query_balance` is fed from here - the snapshot refresh sweep (doc 15, §4.1) runs `getbalance()`, a BTC Decimal scaled to integer sats, on the drainer clock; the request path serves the stored row - and `manage_bitcoin` runs through the §4.6 executor. Coin selection and signing stay inside bitcoind ([hide secrets](../../GLOSSARY.md#hide-secrets)). **A payment is made and signed first, and sent in a second step.** So its fee is the one that was checked, its txid is in the audit log before anything moves, and when bitcoind does not answer, the same transaction can go out again without paying twice. LND offers no such way: its payments carry the handle as their label instead, and a lost answer stays `unknown`.
 
 ### 4.3 LND client access (advanced extension)
 
@@ -253,7 +253,7 @@ Parent folders under `~/spacer/` live under one of three homes - `arbiter/`, `pe
   arbiter/                # everything that must stay out of the AI's reach
     bin/                  # arbiter-side clients: lncli, bitcoind, bitcoin-cli, bitcoin-tx, bitcoin-wallet
     bitcoin/              # bitcoind datadir
-    lnd/                  # LND credentials (admin.macaroon, tls.cert)
+    lnd/                  # LND credentials (arbiter.macaroon, tls.cert)
     ecash/                # nutshell wallet datadir (eCash extension; arrives with the live mint, sp-2hwco4.4)
   petitioner/             # client-side process: petcli, the protocol shim (§5.1)
   test-harness/           # testbed scaffolding: wrappers, smoke tests, tooling

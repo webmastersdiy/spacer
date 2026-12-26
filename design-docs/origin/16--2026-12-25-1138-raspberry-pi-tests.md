@@ -33,7 +33,7 @@ In stage A the separation is a matter of instructions, and the AI sees every add
 - **The total is agreed with the owner first**, and nobody tops it up. A few hundred thousand sats are enough for everything, most of it in one channel.
 - **Every destination belongs to the owner.** Most payments go back to the Pi's own wallet and cost only the fee; a few go to another wallet of the owner's, to see them arrive.
 - **The limits are set lower than their defaults:** fees, the largest amount per approval, and an eCash allowance of a few thousand sats, because the mint can lose it.
-- **The books must agree after every case, to the sat.** There are four: what petcli was told, the audit log, the node's own list (on-chain payments carry the handle as their label, Lightning payments have their hash in the audit log), and the balance: start minus fees is end.
+- **The books must agree after every case, to the sat.** There are four: what petcli was told, the audit log, the node's own list (on-chain payments carry the handle as their label with LND, and have their txid in the audit log with bitcoind; Lightning payments have their hash there), and the balance: start minus fees is end.
 - **These coins stay apart from the owner's others, afterwards too.** Sessions, a mint and a channel partner have seen them.
 
 ## 4. Decisions about the setup
@@ -41,7 +41,7 @@ In stage A the separation is a matter of instructions, and the AI sees every add
 - **64-bit Pi 5, SSD, official power supply, battery for its clock.** An SD card can take seconds to confirm a write. That slows every reply down, and it is a bad place for the database of a Lightning node, where an old copy after a power cut can cost the channel.
 - **Pruned bitcoind first, then LND on top of it.** The first sync takes days, so it starts first; T0 and T1 do not need it. A light client would be ready within the hour, but then the Pi trusts strangers for what it sees of the chain.
 - **LND unlocks itself** (`wallet-unlock-password-file`). Otherwise every power cut in the plan waits for a person.
-- **The arbiter gets a macaroon for the calls in `lnd.py` and no others.** With the admin macaroon, a bug in the arbiter can also close channels.
+- **The arbiter gets a macaroon for the calls in `lnd.py` and no others**, and a bitcoind user of its own for those in `bitcoin.py` (`../../arbiter/ops/README.md`). With the admin macaroon, a bug in the arbiter can also close channels.
 - **Ten small coins instead of one.** LND spends only confirmed coins, so with a single one every payment blocks the next until a block is found.
 - **The seed and LND's `channel.backup` exist outside the Pi before a channel is opened.**
 - **The petitioner sits on another machine** and comes through ssh, so that lost replies are real.
