@@ -927,7 +927,8 @@ esac
         "bitcoin-cli": """#!/bin/sh
 shift
 case "$*" in
-  getblockchaininfo) printf '{"chain":"signet","initialblockdownload":false}';;
+  getblockchaininfo) printf '{"chain":"signet","blocks":1,"headers":1,"time":%s,"initialblockdownload":false}' "$(date +%s)";;
+  getnetworkinfo) printf '{"connections":8}';;
   getbalance*) printf '0.00050000';;
   estimatesmartfee*) printf '{"feerate":0.00002000,"blocks":6}';;
   *' send '*) case "$*" in *locked*) echo "error code: -13" >&2; exit 13;; esac

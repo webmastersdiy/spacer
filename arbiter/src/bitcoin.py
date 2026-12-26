@@ -70,6 +70,10 @@ FEE_TARGET_BLOCKS = 6
 # transaction for less (-mintxfee).
 LOWEST_FEE_RATE = Decimal(1)
 
+# A node whose newest block is older has missed some. LND goes by the same
+# two hours. initialblockdownload is about a whole day.
+_NEWEST_BLOCK_S = 2 * 3600
+
 _SATS_PER_BTC = 100_000_000
 
 # bitcoin-cli's exit codes for a transaction that the node does not
@@ -220,8 +224,15 @@ def not_ready():
     info = getblockchaininfo()
     if info.get("chain") not in network.current().node_names:
         return f"the node is on {info.get('chain')!r}, not {network.current().name}"
-    if info.get("initialblockdownload"):
+    # After a power cut the node is some blocks behind: it writes them to
+    # the disk about once an hour. The wallet lacks the coins that came with
+    # them, and the node learns from others only that there are more.
+    if not _run_json("getnetworkinfo")["connections"]:
+        return "the node has no connection to other nodes"
+    if info.get("initialblockdownload") or info["blocks"] < info["headers"]:
         return "the node is still downloading blocks"
+    if time.time() - info["time"] > _NEWEST_BLOCK_S:
+        return "the node's newest block is more than two hours old"
     if _feerate() is None:
         return "the node has no fee estimate yet"
     # Raises if there is no wallet. After a restart, bitcoind loads only
@@ -327,7 +338,10 @@ echo "$@" >> {argv_log}
 case "$1" in -datadir=*) shift;; esac
 case "$1" in
   getblockchaininfo)
-    printf '{{"chain":"signet","blocks":42,"initialblockdownload":false}}'
+    cat {work}/chain
+    ;;
+  getnetworkinfo)
+    cat {work}/peers
     ;;
   getbalance)
     [ ! -e {work}/no-wallet ] || {{ echo "No wallet is loaded." >&2; exit 18; }}
@@ -368,17 +382,16 @@ esac
     )
     fake.chmod(0o755)
     (work / "feerate").write_text('{"feerate":0.00002001,"blocks":6}')
+    up_to_date = {"chain": "signet", "blocks": 42, "headers": 42, "time": int(time.time()) - 7000, "initialblockdownload": False}
+    (work / "chain").write_text(json.dumps(up_to_date))
+    (work / "peers").write_text('{"connections":8}')
     os.environ["BITCOIN_CLI_BIN"] = str(fake)
     os.environ["BITCOIN_DATADIR"] = str(work)
 
     try:
         # Read-only round-trip.
         info = getblockchaininfo()
-        assert info == {
-            "chain": "signet",
-            "blocks": 42,
-            "initialblockdownload": False,
-        }, info
+        assert info == up_to_date, info
 
         # Balance returns Decimal at full precision.
         bal = getbalance()
@@ -433,9 +446,20 @@ esac
             assert outcome is expected and len(sent) == calls, (answers, outcome, sent)
             assert all(line.endswith(" sendrawtransaction 02ff") for line in sent), sent
 
-        # Ready only on the configured network, with a wallet and with an
-        # estimate.
+        # Ready only with all blocks, on the configured network, with a
+        # wallet and with an estimate.
         assert not_ready() is None
+        for change, reason in (
+            ({"initialblockdownload": True}, "downloading"),
+            ({"headers": 43}, "downloading"),
+            ({"time": up_to_date["time"] - 300}, "two hours old"),
+        ):
+            (work / "chain").write_text(json.dumps({**up_to_date, **change}))
+            assert reason in not_ready(), (change, not_ready())
+        (work / "chain").write_text(json.dumps(up_to_date))
+        (work / "peers").write_text('{"connections":0}')
+        assert "no connection" in not_ready()
+        (work / "peers").write_text('{"connections":1}')
         (work / "no-wallet").touch()
         try:
             not_ready()

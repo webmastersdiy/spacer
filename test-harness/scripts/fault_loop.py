@@ -104,8 +104,11 @@ def btc(sats):
 
 if me == "bitcoin-cli":
     if words[0] == "getblockchaininfo":
-        print(json.dumps({{"chain": conf.get("chain", "signet"), "blocks": 100, "headers": 100,
-                          "initialblockdownload": conf.get("syncing", False)}}))
+        # A node after a power cut: it does not call this initialblockdownload.
+        print(json.dumps({{"chain": conf.get("chain", "signet"), "blocks": 100, "time": int(time.time()),
+                          "headers": 107 if conf.get("syncing") else 100, "initialblockdownload": False}}))
+    elif words[0] == "getnetworkinfo":
+        print('{{"connections": 8}}')
     elif words[0] == "getbalance":
         print(btc(conf.get("wallet_sats", 50000)))
     elif words[0] == "estimatesmartfee":
@@ -812,17 +815,22 @@ def node_on_another_network(rig):
 
 @case
 def node_down_when_due(rig):
-    """A payment that falls due while the node is down waits, then is paid once."""
-    r = rig()
-    token = r.register(ADDRESS_A)
-    r.start()
-    handle = r.send_bitcoin(token)
-    r.node(down=True)
-    time.sleep(17)
-    assert not r.payments()
-    r.node()
-    assert r.outcome(handle, 60)["status"] == "sent"
-    assert len(r.payments()) == 1, r.payments()
+    """A payment waits while the node is down or some blocks behind, then is paid once."""
+    handles = {}
+    for r in rig(), rig(mode="lightning"):
+        token = r.register(ADDRESS_A)
+        r.start()
+        handles[r] = r.send_bitcoin(token)
+        r.node(down=True)
+    for reason, then in ("exited", {"syncing": True}), ("still", {}):
+        for r in handles:
+            waits = lambda: [e for e in r.events("action_postponed") if reason in e["payload"]["reason"]]
+            r.until(waits, 40, f"the payment to wait ({reason})")
+            assert not r.payments(), r.payments()
+            r.node(**then)
+    for r, handle in handles.items():
+        assert r.outcome(handle, 60)["status"] == "sent"
+        assert len(r.payments()) == 1, r.payments()
 
 
 @case

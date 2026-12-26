@@ -55,7 +55,7 @@ for the node's `bitcoin.conf`:
 
 ```
 rpcauth=arbiter:<salt>$<hash>
-rpcwhitelist=arbiter:getblockchaininfo,getbalance,estimatesmartfee,send,testmempoolaccept,sendrawtransaction
+rpcwhitelist=arbiter:getblockchaininfo,getnetworkinfo,getbalance,estimatesmartfee,send,testmempoolaccept,sendrawtransaction
 # Without this, nobody else may do anything any more, you and LND included.
 rpcwhitelistdefault=0
 ```
@@ -116,6 +116,13 @@ audit log has the details.
 | `manage_lightning` | `lncli trackpayment --json <payment_hash>` | `IN_FLIGHT` can take days: wait. `FAILED`, or no such payment: register the invoice again |
 | `fund_ecash` | Stop the arbiter, `bin/recover-ecash <handle>` | It fetches the coins, or says how to look up whether the mint was paid. If it was not, raise the allowance by that amount: the ledger goes on counting it |
 | `defund_ecash` | Stop the arbiter, `bin/recover-ecash own` | It fetches what the mint has issued. 0 sats: the token still belongs to the petitioner |
+
+**After a power cut, bitcoind keeps a payment to itself** that had not
+reached another node yet, `unknown` or `sent`. It tries again only after 12
+to 36 hours. If there is no confirmation after an hour, send it once more:
+`bitcoin-cli sendrawtransaction <hex>`, with the `hex` from
+`gettransaction`. It is the same payment and cannot be paid twice. LND does
+this by itself.
 
 **Never put an old copy of `state/` or `config/` back.** It does not know
 which destinations have been paid since, or how much eCash is out. To undo

@@ -151,7 +151,7 @@ Enforces both anonymity-set delays - [action delay](../../GLOSSARY.md#action-del
 - **The same request counts once.** The petitioner names every write itself, with a random handle, and the arbiter remembers for good which ones it has accepted. If the arbiter made the handle, as it did at first, a lost acknowledgment would leave the petitioner with a payment that it cannot ask about, and with no better idea than to order a second one. petcli does not repeat anything by itself: it names the handle and leaves the decision to the AI.
 - **Ask again before paying.** Hours can lie between submission and payment, so the executor passes every gate again right before it: an approval that the operator took back in the meantime counts, and so does the allowance used up by another request.
 - **Every handle gets an outcome.** When the arbiter cannot tell whether money moved, it says so (`unknown`, §4.8) instead of guessing `failed`, because a wrong `failed` invites a second payment. And once a payment is made, nothing that goes wrong afterwards, such as a full disk, turns `sent` into anything else.
-- **A node that is not ready** (down, syncing, on another network) is waited for, up to an hour. Then the action fails; it does not stay in line for days.
+- **A node that is not ready** (down, some blocks behind, on another network) is waited for, up to an hour. Then the action fails; it does not stay in line for days.
 - **At most 20 wait.** Actions run one after the other, and a worthless eCash token takes minutes to find out about. Without a limit a petitioner could keep everybody else's payment waiting for days.
 
 ### 4.7 Recipient address registry
