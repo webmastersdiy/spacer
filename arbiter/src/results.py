@@ -353,6 +353,7 @@ if __name__ == "__main__":
     # --- A second poll within the floor returns not_yet. After it the
     # same result comes again, for a day. Then it is gone, also from the
     # disk.
+    poll("another_handle", now=t_dep + 1.0)
     status, got, kind = poll(H, now=t_dep + 1.0)  # 0.9s after first poll
     assert (status, got, kind) == ("not_yet", None, None), "floor must throttle"
     assert poll(H, now=t_dep + 0.1 + POLL_FLOOR_S + 1.0) == ("result", payload, "result")
@@ -361,7 +362,7 @@ if __name__ == "__main__":
     with state.connect() as conn:
         assert conn.execute("SELECT result_json FROM results").fetchall() == [("",)]
         # Only the last poll still has a floor row.
-        assert conn.execute("SELECT COUNT(*) FROM result_poll_floor").fetchone() == (1,)
+        assert conn.execute("SELECT handle FROM result_poll_floor").fetchall() == [(H,)]
 
     # --- Never-existed handle: poll returns not_yet. The floor is
     # anchored after the first poll, so a second poll within the floor

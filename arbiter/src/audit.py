@@ -222,6 +222,8 @@ if __name__ == "__main__":
         f.write('{"ts":"2001-01-01T00:00:00Z","event":"to')
     assert abs(last_time() - time.time()) < 5, last_time()
     check_clock()
+    # Only the operator's account can read it, whatever the umask is.
+    assert tmp.stat().st_mode & 0o777 == 0o600, oct(tmp.stat().st_mode)
     time_time, time.time = time.time, lambda: time_time() - 120
     try:
         check_clock()

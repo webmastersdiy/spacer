@@ -161,11 +161,12 @@ def _parse_token(stdout):
 
 
 def _norm_mint_url(url):
-    """Normalize a mint URL for the pin comparison: trim, drop a
-    trailing slash, lowercase. Mint URLs are scheme+host(+port); this
-    folds the cosmetic differences (trailing slash, host case) that
-    must not let a same-mint token read as foreign."""
-    return (url or "").strip().rstrip("/").lower()
+    """A mint URL the way the wallet compares it: the host in small
+    letters, no slash at the end. The rest counts as it is spelled: one
+    host can serve several mints, each at a path of its own."""
+    scheme, _, rest = (url or "").strip().partition("://")
+    host, slash, path = rest.partition("/")
+    return f"{scheme}://{host.lower()}{slash}{path}".rstrip("/")
 
 
 # === fees ===========================================================
@@ -896,8 +897,8 @@ case "$1" in
     case "$2" in *stale*) born=1;; *) born=4000000000;; esac
     printf '{"num_msat":"%s000","timestamp":"%s","expiry":"60","payment_hash":"feed"}' "$sats" "$born";;
   payinvoice) echo "$*" >> "$FAKES/moved"
+    [ -e "$FAKES/no_route" ] && { printf '{"status":"FAILED","failure_reason":"FAILURE_REASON_NO_ROUTE"}'; exit 1; }
     case "$*" in
-      *noroute*) printf '{"status":"FAILED","failure_reason":"FAILURE_REASON_NO_ROUTE"}'; exit 1;;
       *ourown*) echo "self-payments not allowed" >&2; exit 1;;
       *hangup*) echo "Unavailable" >&2; exit 1;;
     esac
@@ -1052,6 +1053,13 @@ esac
             {"token": [{"mint": "https://mint.y", "proofs": [{"amount": 7}]}]}
         ) == ({"https://mint.y"}, 7)
 
+        for url, same in (
+            ("https://mint.example.test", True), ("https://Mint.Example.test/", True),
+            ("https://mint.example.test/usd", False), ("http://mint.example.test", False), (None, False),
+        ):
+            assert (_norm_mint_url(url) == _norm_mint_url("https://mint.example.test")) is same, url
+        assert _norm_mint_url("https://m.x/Bitcoin/") != _norm_mint_url("https://m.x/bitcoin")
+
         # --- on-chain, from bitcoind and from LND -------------------
         approve("manage_bitcoin", "manage_lightning", "fund_ecash", "defund_ecash")
         for mode, txid, fee in (("onchain", "b" * 64, 291), ("lightning", "a" * 64, 430)):
@@ -1073,7 +1081,19 @@ esac
         # --- eCash: there and back ----------------------------------
         os.environ["SPACER_MODE"] = "ecash"
         (work / "allowance.yaml").write_text("ecash_allowance_sats: 7000\n")
+        # Before the sats leave, the ledger counts them and the log knows
+        # how to look for them. A power cut then loses neither.
+        import lnd
+        payinvoice, known = lnd.payinvoice, []
+
+        def pay_and_look(*args):
+            known.append((ecash.outstanding_sats(), last("action_started").get("mint_quote")))
+            return payinvoice(*args)
+
+        lnd.payinvoice = pay_and_look
         payload, _ = run("fund_ecash", {"amount_sats": 5000})
+        lnd.payinvoice = payinvoice
+        assert known == [(5000, "QUOTEID123")], known
         assert payload["token"].startswith("cashuB") and payload["status"] == "funded", payload
         assert last("action_started")["mint_quote"] == "QUOTEID123"
         assert ecash.outstanding_sats() == 5002, "the routing fee left our node, too"
@@ -1129,9 +1149,28 @@ esac
         fails("manage_bitcoin", {"amount_sats": 500}, "tb1q", reason="standing approval")
         approve("manage_bitcoin", "manage_lightning", "fund_ecash", "defund_ecash")
 
+        # --- no record, no payment -----------------------------------
+        record, out = audit.record, ecash.outstanding_sats()
+
+        def no_room(event, payload=None, sync=True):
+            if event == "action_started":
+                raise OSError("No space left on device")
+            record(event, payload, sync)
+
+        audit.record = no_room
+        token = fails("manage_bitcoin", {"amount_sats": 500}, "tb1q", reason="No space left")
+        fails("fund_ecash", {"amount_sats": 1000}, reason="No space left")
+        audit.record = record
+        assert registry.lookup(token)[0] == "ok" and ecash.outstanding_sats() == out
+
         # --- the node or the mint says no: all is as before ----------
+        (work / "no_route").touch()
+        token = fails("manage_lightning", {"amount_sats": 1000}, "lntbs1000n1p", reason="NO_ROUTE", moves=1)
+        assert registry.lookup(token)[0] == "ok"
+        fails("fund_ecash", {"amount_sats": 1000}, reason="NO_ROUTE", moves=1)
+        assert ecash.outstanding_sats() == out, "a funding that never was must not use up the allowance"
+        (work / "no_route").unlink()
         for op, sats, real, reason in (
-            ("manage_lightning", 1000, "lntbs1000n1pnoroute", "NO_ROUTE"),
             ("manage_lightning", 1000, "lntbs1000n1pourown", "self-payments"),
             ("manage_bitcoin", 500, "tb1qpoor", "insufficient funds"),
         ):

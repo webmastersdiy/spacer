@@ -33,7 +33,9 @@ printf "Today (%s):\n" "$today"
 # rest is parsed below.
 tmp="$(mktemp -t arb-today.XXXXXX)"
 trap 'rm -f "$tmp"' EXIT
-git log --since="$since" --reverse --pretty=tformat:'%H %cI' > "$tmp"
+# Not --since: that stops at the first older commit, and one made while the
+# clock was behind would hide the others of today.
+git log --since-as-filter="$since" --reverse --pretty=tformat:'%H %cI' > "$tmp"
 
 if [ ! -s "$tmp" ]; then
     printf "  (no changes today)\n"

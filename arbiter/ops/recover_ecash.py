@@ -26,7 +26,7 @@ import state
 
 def _started(handle):
     """What the audit log says about the start of this funding."""
-    for line in audit.path().read_text(encoding="utf-8").splitlines():
+    for line in audit.path().read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             record = json.loads(line)
         except ValueError:

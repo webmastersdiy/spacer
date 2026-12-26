@@ -39,6 +39,9 @@ import state
 
 OK, LOOK, FIX = "ok", "look", "FIX"
 
+UNITS = Path("/etc/systemd/system")
+ACCOUNTS = Path("/etc/passwd")
+
 # The modules report trouble with a config file to the audit log. Here
 # it is collected and shown instead: this check leaves no trace.
 _reported = []
@@ -83,6 +86,20 @@ def check_clock():
             )
 
 
+def check_units():
+    """Whether systemd, where there is one, starts the arbiter and the
+    snapshots, and from units that belong to this version."""
+    if _output("systemctl", "--version") is None:
+        return
+    for name in ("spacer-arbiter.service", "spacer-arbiter-snapshot.timer"):
+        if _output("systemctl", "is-enabled", name) != "enabled":
+            yield LOOK, f"{name} does not start with this computer: see ops/README.md"
+    for unit in sorted((ROOT / "ops").glob("spacer-arbiter*")):
+        installed = UNITS / unit.name
+        if installed.exists() and installed.read_bytes() != unit.read_bytes():
+            yield FIX, f"{installed} is not from this version: sudo cp {unit} {UNITS}/ && sudo systemctl daemon-reload"
+
+
 def check_power():
     throttled = _output("vcgencmd", "get_throttled")
     if throttled is None:
@@ -99,7 +116,9 @@ def check_files():
     else:
         yield OK, f"{ROOT} is closed to other accounts"
     others = [
-        fields[0] for fields in (line.split(":") for line in open("/etc/passwd"))
+        fields[0] for fields in (
+            line.split(":") for line in ACCOUNTS.read_text(encoding="utf-8", errors="replace").splitlines()
+        )
         if len(fields) == 7 and fields[2].isdigit() and 1000 <= int(fields[2]) < 60000
         and int(fields[2]) != os.getuid() and not fields[6].strip().endswith(("nologin", "false"))
     ]
@@ -154,7 +173,7 @@ def check_mint():
     if os.environ.get("SPACER_MODE") != "ecash":
         return
     said = ecash.info()
-    pinned = (ROOT / "config" / "cashu-pin.yaml").read_text().rsplit("cashu_pin_version:", 1)[1].strip()
+    pinned = (ROOT / "config" / "cashu-pin.yaml").read_text(encoding="utf-8").rsplit("cashu_pin_version:", 1)[1].strip()
     if f"Version: {pinned}\n" in said:
         yield OK, f"cashu is version {pinned}, as tested"
     else:
@@ -223,8 +242,8 @@ def main():
     audit.record = _collect
     worst = OK
     for check in (
-        check_settings, check_clock, check_power, check_files, check_disk, check_node,
-        check_mint, check_config, check_history,
+        check_settings, check_clock, check_units, check_power, check_files, check_disk,
+        check_node, check_mint, check_config, check_history,
     ):
         try:
             for level, text in check():

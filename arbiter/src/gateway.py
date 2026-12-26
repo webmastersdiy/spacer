@@ -1212,6 +1212,26 @@ if __name__ == "__main__":
     [(handle, op, params)] = timing.due_actions(now=time.time() + 60.0)
     assert (handle, params["recipient_token"]) == (ack["handle"], token), params
 
+    # Nor does the disk tell them apart: each waits three times, for the
+    # request, for its row and for the decision. An SD card is slow enough
+    # for the petitioner to count.
+    waits, os_fsync = [], os.fsync
+    os.fsync = lambda fd: (waits.append("log"), os_fsync(fd))
+    with state.connect() as conn:
+        conn.set_trace_callback(lambda sql: waits.append("row") if sql == "COMMIT" else None)
+    _, other = registry.add("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+    for name, wrong in (
+        ("approved", {}), ("not on the ladder", {"amount_sats": 1234}),
+        ("unknown", {"recipient_token": "ABCDE4"}), ("not approved", {"recipient_token": other}),
+    ):
+        del waits[:]
+        ask({"op": "manage_bitcoin", "recipient_token": token, "amount_sats": 1000, **wrong})
+        assert sorted(waits) == ["log", "log", "row"], (name, waits)
+    os.fsync = os_fsync
+    with state.connect() as conn:
+        conn.set_trace_callback(None)
+        conn.execute("DELETE FROM pending_actions WHERE handle != ?", (handle,))
+
     # Too many are waiting: the same again.
     MAX_WAITING_ACTIONS = 1
     ack, _ = ask({"op": "manage_bitcoin", "recipient_token": token, "amount_sats": 1000})

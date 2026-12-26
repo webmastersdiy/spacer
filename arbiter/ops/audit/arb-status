@@ -29,6 +29,19 @@ EOF
     exit 1
 fi
 
+# A power cut or a worn-out SD card can damage the history. Then git makes
+# no more commits, and only git can tell.
+if ! damage="$(git fsck --no-dangling --no-progress 2>&1)"; then
+    printf "Snapshot status: DAMAGED. No more snapshots are made. git says:\n"
+    printf '%s\n' "$damage" | head -n 4 | sed 's/^/  /'
+    cat <<EOF
+  Keep it, and start a new history:
+    cd "$ARBITER_ROOT" && mv .git state/damaged-history && git init -q && ops/snapshot.sh
+
+EOF
+    exit 1
+fi
+
 last_ts="$(git log -1 --pretty=format:'%ct' 2>/dev/null || echo 0)"
 last_iso="$(git log -1 --pretty=format:'%cI' 2>/dev/null || echo 'never')"
 
@@ -55,7 +68,8 @@ if [ -n "$(find state/snapshot-ran -mmin -3 2>/dev/null)" ]; then
     overall="OK"
 else
     cron_state="NOT RUNNING (no run in the last 3 minutes)"
-    overall="WARN: check the timer (systemctl status spacer-arbiter-snapshot.timer)"
+    overall="WARN: run ops/snapshot.sh. If it says nothing, the timer is what
+                     does not run (systemctl status spacer-arbiter-snapshot.timer)"
 fi
 
 if [ "$pending" -gt 0 ]; then

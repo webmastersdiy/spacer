@@ -36,7 +36,8 @@ since="${days} days ago"
 
 tmp="$(mktemp -t arb-anom.XXXXXX)"
 trap 'rm -f "$tmp"' EXIT
-git log --since="$since" --reverse --pretty=tformat:'%H %ct %cI' > "$tmp"
+# Not --since: see arb-today.
+git log --since-as-filter="$since" --reverse --pretty=tformat:'%H %ct %cI' > "$tmp"
 
 flags="$(mktemp -t arb-anom-flags.XXXXXX)"
 trap 'rm -f "$tmp" "$flags"' EXIT

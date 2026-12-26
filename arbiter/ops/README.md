@@ -30,6 +30,9 @@ it, and a clone of a public repository is one `git push` away from
 publishing them. `deploy.sh` and `snapshot.sh` refuse a repository that
 has a remote. Run `deploy.sh` again to update, with the arbiter stopped.
 
+Every network needs a directory of its own: tokens that were paid on
+signet, and eCash that is out there, mean nothing on mainnet.
+
 Which files `config/` can hold: `../config/README.md`. Without any, every
 payment is refused.
 

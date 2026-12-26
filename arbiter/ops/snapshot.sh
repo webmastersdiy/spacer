@@ -28,12 +28,22 @@ if [ ! -e .git ] || [ -n "$(git remote)" ]; then
     exit 1
 fi
 
-# Left behind by a power cut, it would stop every snapshot from now on.
-find .git/index.lock -mmin +5 -delete 2>/dev/null || true
+# Left behind by a power cut, one of these would stop every snapshot from
+# now on.
+find .git -name '*.lock' -mmin +5 -delete 2>/dev/null || true
 
+# core.fsync: git does not wait by itself until new files are on the disk.
+# After a power cut the newest commit can then consist of empty files, and
+# git makes no further one. gc.autoDetach: systemd stops whatever goes on
+# in the background when this script ends, so git tidies up before that.
+# The others: the operator's own git settings do not apply here.
+git() {
+    command git -c core.fsync=all -c gc.autoDetach=false \
+        -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+        -c user.name=snapshot -c user.email=snapshot@localhost "$@"
+}
 git add -A
-git diff --cached --quiet || git -c user.name=snapshot -c user.email=snapshot@localhost \
-    commit -q -m "snapshot: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+git diff --cached --quiet || git commit -q -m "snapshot: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # arb-status looks at this: a minute without a change makes no commit.
 mkdir -p state

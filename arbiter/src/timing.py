@@ -384,18 +384,17 @@ if __name__ == "__main__":
     # Re-running migrate must be a no-op.
     state.migrate()
 
-    # Window pickers stay inside their declared bounds across many
-    # samples. The randomization is uniform; checking 100 samples
-    # exercises the boundary handling.
-    for _ in range(100):
-        a = _action_window_s()
-        assert _TEST_ACTION_MIN_S <= a <= _TEST_ACTION_MAX_S, a
-        r = _result_window_s("result")
-        assert _TEST_RESULT_MIN_S <= r <= _TEST_RESULT_MAX_S, r
-        j = _result_window_s("rejection")
-        assert _TEST_REJECTION_MIN_S <= j <= _TEST_REJECTION_MAX_S, j
-        g = mint_gap_s()
-        assert _TEST_MINT_GAP_MIN_S <= g <= _TEST_MINT_GAP_MAX_S, g
+    # Every delay stays inside its bounds and uses all the room between
+    # them: one that is always the same hides nothing.
+    for pick, low, high in (
+        (_action_window_s, _TEST_ACTION_MIN_S, _TEST_ACTION_MAX_S),
+        (lambda: _result_window_s("result"), _TEST_RESULT_MIN_S, _TEST_RESULT_MAX_S),
+        (lambda: _result_window_s("rejection"), _TEST_REJECTION_MIN_S, _TEST_REJECTION_MAX_S),
+        (mint_gap_s, _TEST_MINT_GAP_MIN_S, _TEST_MINT_GAP_MAX_S),
+    ):
+        picked = sorted(pick() for _ in range(200))
+        fifth = (high - low) / 5
+        assert low <= picked[0] < low + fifth and high - fifth < picked[-1] <= high, picked
 
     # Enqueue one of each kind.
     h_action = "smoke-action"

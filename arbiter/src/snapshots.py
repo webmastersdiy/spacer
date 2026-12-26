@@ -391,6 +391,12 @@ esac
         os.environ["BITCOIN_CLI_BIN"] = str(fake_bitcoin)
         _retry_at.clear()
 
+        # The clock is random within the band, or the refreshes would tell
+        # when a payment is made.
+        picked = sorted(_refresh_window_s() for _ in range(200))
+        assert _TEST_REFRESH_MIN_S <= picked[0] < _TEST_REFRESH_MIN_S + 2, picked
+        assert _TEST_REFRESH_MAX_S - 2 < picked[-1] <= _TEST_REFRESH_MAX_S, picked
+
         # First sweep (onchain mode): only query_balance is active;
         # missing row counts as due. 50_000 is T0 (cloak no-op) and
         # grid-aligned, so served == real.
@@ -399,12 +405,10 @@ esac
         served, age = serve("query_balance")
         assert served == 50_000, served
         assert 0.0 <= age < 5.0, age
-        # The renewal clock landed inside the band.
-        due_at = _next_refresh_at("query_balance")
-        assert due_at is not None
-        lo = time.time() + _TEST_REFRESH_MIN_S - 5.0  # refresh ran moments ago
-        hi = time.time() + _TEST_REFRESH_MAX_S
-        assert lo <= due_at <= hi, (due_at, lo, hi)
+        # The renewal clock landed inside the band; the refresh ran
+        # moments ago.
+        due_in = _next_refresh_at("query_balance") - time.time()
+        assert _TEST_REFRESH_MIN_S - 1 <= due_in <= _TEST_REFRESH_MAX_S, due_in
 
         # Not due again yet: an immediate sweep refreshes nothing.
         assert refresh_due() == 0

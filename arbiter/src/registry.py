@@ -1355,6 +1355,18 @@ if __name__ == "__main__":
         t.join()
     assert won.count(True) == 1, won
 
+    # A used token must still be used after a power cut: the new file is
+    # on the disk before it replaces the old one, and then so is its name.
+    import stat
+    os_fsync, os_replace, order = os.fsync, os.replace, []
+    os.fsync = lambda fd: (order.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"), os_fsync(fd))
+    os.replace = lambda *a: (order.append("rename"), os_replace(*a))
+    _, tok = add(addr)
+    assert order[:3] == ["file", "rename", "directory"], order
+    del order[:]
+    assert consume(tok, addr, "h") and order[:3] == ["file", "rename", "directory"], order
+    os.fsync, os.replace = os_fsync, os_replace
+
     # Another process adds entries while this one consumes: nobody's
     # change gets lost.
     import subprocess
@@ -1373,7 +1385,7 @@ if __name__ == "__main__":
         mine.append(tok)
     assert adder.returncode == 0
     assert all(on_disk(tok)["used"] for tok in mine), "a used token came back"
-    assert len(_parse(tmp_yaml.read_text())) == 2 + 20 + len(mine)
+    assert len(_parse(tmp_yaml.read_text())) == 3 + 20 + len(mine)
     os.unlink(str(tmp_audit) + ".2")
 
     # --- Mtime-based reload ------------------------------------------

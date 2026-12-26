@@ -60,6 +60,8 @@ It commits only when something staged actually changed (quiescent minutes produc
 
 **The history is a repository of its own, in the deployed directory, and it has no remote.** `config/` holds the operator's real addresses, and this source repository is public: with the arbiter running inside a clone of it, the snapshots would put the addresses one `git push` away from the world. So the deploy script copies the code into a separate directory, and both scripts refuse to work in a repository that has a remote.
 
+**It must survive a power cut.** By itself git does not wait until new files are on the disk. After a cut the newest commit can consist of empty files, and then git makes no further one, without anybody noticing. So `snapshot.sh` asks for `core.fsync=all`. If the history gets damaged anyway (a worn-out SD card), `arb-status` says so and how to start a new one, and `deploy.sh` goes on without it: an arbiter that cannot be updated is worse than a gap in its history.
+
 ## 5. What the operator gets
 
 From the arbiter console (the same KVM used for [HITL](../../GLOSSARY.md#human-in-the-loop-hitl-approval) and the [recipient address registry](../../GLOSSARY.md#recipient-address-registry)), standard git porcelain queries the history: `git log --since=1.day`, `git log -- config/` ("did anyone edit config?"), `git log -- src/ bin/` ("did a release land?"), `git blame config/destinations.yaml` for per-line provenance. The load-bearing distinction is `src/` + `bin/` (deploys, rare) vs. `config/` (operator edits, frequent); a burst of `src/` commits outside a deploy window is itself a flag. §8 wraps these in plain-English scripts for operators who do not know git.
@@ -146,6 +148,7 @@ The reconciliation pass corrected §3 (added `ops/` as a fourth tracked subtree 
 **Deliberate script divergences from the §8/§9 narrative:**
 
 - **Local time everywhere,** because the operator compares the output with memory ("did I do that, at about that time?"). Until 2026-12-25 the scripts printed local times and called them UTC. The night window is tunable via `ARB_NIGHT_START` / `ARB_NIGHT_END`.
+- **A wrong clock hides nothing.** `git log --since` stops at the first commit that is older. One made while the clock was behind (a Raspberry Pi that started without network) would hide every edit before it, so the scripts use `--since-as-filter`.
 - **Gaps between commits prove nothing:** a quiet hour makes no commits. `snapshot.sh` therefore touches `state/snapshot-ran` at every run, and `arb-status` looks at that; the gap heuristic is gone.
 - **"Untracked files outside the tracked subtrees" lives in `arb-status`,** not `arb-anomalies` - it is a current-state check; `arb-anomalies` walks history only.
 - **Two §9 signatures are not heuristics:** "config change while unattended" needs an operator-schedule model the system lacks (substitute: `arb-config-only` + the daily routine); "burst of commits in a minute" is structurally prevented by the once-per-minute cron.

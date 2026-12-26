@@ -28,6 +28,7 @@ same time; the whole loop takes about two minutes, most of it the
   fault_loop.py --keep       keep the throwaway directories
 """
 import argparse
+import fcntl
 import http.client
 import json
 import os
@@ -171,7 +172,7 @@ elif me == "cashu":
     elif words[0] == "receive":
         if "spent" in words[1]:
             sys.stderr.write("Exception: Mint Error: proofs already spent (Code: 11001)\n"); sys.exit(1)
-        change(int(words[1].split("_")[-1]))
+        time.sleep(conf.get("mint_delay_s", 0)); change(int(words[1].split("_")[-1]))
     elif words[0] == "info":
         print("Version: " + conf.get("cashu_version", "0.1") + "\nMints:")
         print("no connection" if conf.get("mint_down") else "        - Supported NUTS: NUT-4")
@@ -187,6 +188,12 @@ elif me == "cashu":
 '''
 
 
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Rig:
     """One throwaway arbiter with its stand-in node, files and port."""
 
@@ -199,9 +206,7 @@ class Rig:
             fake.write_text(_FAKE.format(python=sys.executable, here=str(self.dir)))
             fake.chmod(0o755)
         self.node()
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = _free_port()
         cfg = self.dir / "config"
         # Start from a clean environment on purpose: no variable of the
         # caller's shell may point the arbiter at a real node or wallet.
@@ -494,7 +499,7 @@ def power_cut_during_a_payment(rig):
 
 @case
 def power_cut_with_a_second_payment_waiting(rig):
-    """A power cut during one payment does not lose the next one in line."""
+    """After a power cut nothing is paid at once, and the next payment in line is not lost."""
     r = rig()
     first, second = r.register(ADDRESS_A), r.register(ADDRESS_B)
     r.start()
@@ -503,6 +508,8 @@ def power_cut_with_a_second_payment_waiting(rig):
     time.sleep(16)  # both are overdue by now
     r.node(answer_delay_s=30)
     r.start()
+    time.sleep(4)
+    assert not r.payments(), "the petitioner can see when the arbiter came back"
     r.until(lambda: r.payments(), 30, "a payment to start")
     r.power_cut()
     r.node()
@@ -644,6 +651,30 @@ def no_route(rig):
     assert len(r.payments()) == 1, r.payments()
 
 
+def _refused_by_the_node(rig, mode, exit_code, text):
+    r = rig(mode=mode)
+    token = r.register(ADDRESS_A)
+    r.node(refuses=[exit_code, text])
+    r.start()
+    assert r.outcome(r.send_bitcoin(token))["status"] == "failed"
+    assert text in r.events("action_not_sent")[0]["payload"]["reason"]
+    r.node()
+    assert r.outcome(r.send_bitcoin(token))["status"] == "sent"
+    assert len(r.payments()) == 1, r.payments()
+
+
+@case
+def bitcoind_says_no(rig):
+    """After a clear no from bitcoind the destination can be used again."""
+    _refused_by_the_node(rig, "onchain", 6, "Insufficient funds")
+
+
+@case
+def lnd_says_no(rig):
+    """After a clear no from LND the destination can be used again."""
+    _refused_by_the_node(rig, "lightning", 1, "insufficient funds available to construct transaction")
+
+
 @case
 def invoice_larger_than_declared(rig):
     """A Lightning payment of another amount than the one approved is not made."""
@@ -749,6 +780,7 @@ def second_arbiter(rig):
     r.start()
     handle = r.send_bitcoin(token)
     r.until(lambda: r.payments(), 30, "the payment to start")
+    r.env["ARBITER_PORT"] = str(_free_port())  # the port must not be what stops it
     second = r.launch()
     try:
         assert second.wait(timeout=20) != 0, "the second one must report an error"
@@ -757,7 +789,8 @@ def second_arbiter(rig):
             os.killpg(second.pid, signal.SIGKILL)
     assert r.outcome(handle)["status"] == "sent"
     assert len(r.payments()) == 1, r.payments()
-    assert "Traceback" not in (r.dir / "arbiter.out").read_text()
+    said = (r.dir / "arbiter.out").read_text()
+    assert "another arbiter is running" in said and "Traceback" not in said, said
 
 
 @case
@@ -916,8 +949,8 @@ def two_balances_of_different_size(rig):
     assert all(len(v) == 1 for v in shown.values()), f"the same balance was shown as {shown}"
 
 
-def _stopped_during_a_payment(rig, stop):
-    r = rig()
+def _stopped_during_a_payment(rig, stop, mode="onchain"):
+    r = rig(mode=mode)
     token = r.register(ADDRESS_A)
     r.node(answer_delay_s=4)
     r.start()
@@ -942,6 +975,27 @@ def stop_during_a_payment(rig):
 def ctrl_c_during_a_payment(rig):
     """Ctrl-C stops the arbiter in order and does not reach the node program."""
     _stopped_during_a_payment(rig, lambda pid: os.killpg(pid, signal.SIGINT))
+
+
+@case
+def ctrl_c_during_a_payment_with_lnd(rig):
+    """The same with LND."""
+    _stopped_during_a_payment(rig, lambda pid: os.killpg(pid, signal.SIGINT), mode="lightning")
+
+
+@case
+def ctrl_c_while_the_mint_is_asked(rig):
+    """The same with the eCash wallet, which would lose what it was about to get."""
+    r = rig(mode="ecash")
+    r.node(mint_delay_s=4)
+    r.start()
+    handle = r.ask(op="defund_ecash", token="cashuBgood_2000")["handle"]
+    r.until(lambda: r.calls("cashu", "receive"), 30, "the claim to start")
+    os.killpg(r.proc.pid, signal.SIGINT)
+    assert r.proc.wait(timeout=30) == 0, (r.dir / "arbiter.out").read_text()
+    r.node()
+    r.start()
+    assert r.outcome(handle) == {"status": "defunded", "amount_sats": 2000}
 
 
 @case
@@ -1057,16 +1111,35 @@ def host_check(rig):
     r.allowance(5000)
     root = _deployed(r)
     r.node(cashu_version=(REPO / "arbiter/config/cashu-pin.yaml").read_text().split()[-1])
+    units, accounts = r.dir / "units", r.dir / "passwd"
+    units.mkdir()
+    r.env["PATH"] = f"{r.dir}/bin:{r.env['PATH']}"
+
+    def computer(accounts_text, **says):
+        """What the programs of a Raspberry Pi say, and who can log in."""
+        accounts.write_text(accounts_text)
+        for name, text in says.items():
+            (r.dir / "bin" / name).write_text(f"#!/bin/sh\necho '{text}'\n")
+            (r.dir / "bin" / name).chmod(0o755)
 
     def check(mode):
         return subprocess.run(
-            [sys.executable, str(root / "ops/check_host.py")],
+            [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import check_host as c\n"
+             "c.UNITS, c.ACCOUNTS = c.Path(sys.argv[2]), c.Path(sys.argv[3]); sys.exit(c.main())",
+             str(root / "ops"), str(units), str(accounts)],
             env={**r.env, "SPACER_MODE": mode}, capture_output=True, text=True, timeout=60,
         )
+    nobody = "root:x:0:0::/root:/bin/bash\nlnd:x:1200:1200::/home/lnd:/usr/sbin/nologin\n"
+    computer(nobody, timedatectl="yes", systemctl="enabled", vcgencmd="throttled=0x0", findmnt="/dev/sda2")
+    for unit in (root / "ops").glob("spacer-arbiter*"):
+        shutil.copy(unit, units)
     for mode in ("onchain", "ecash"):
         good = check(mode)
         assert good.returncode == 0, good.stdout + good.stderr
         assert "50,000 sats" in good.stdout and "1 destinations" in good.stdout, good.stdout
+        assert "clock is set" in good.stdout and "power supply is strong" in good.stdout, good.stdout
+        for word in ("SD card", "systemd", "accounts can log in", "not from this version", "does not start"):
+            assert word not in good.stdout, good.stdout
     assert "mint.example.test answers" in good.stdout, good.stdout
     with open(r.dir / "state/audit.log", "a") as f:
         for event, payload in (
@@ -1081,12 +1154,21 @@ def host_check(rig):
     r.approve(None, text="approvals:\n  - op: manage_bitcoin\n    destination: any\n")
     r.node(chain="main", mint_down=True)
     os.chmod(root, 0o755)
+    computer(nobody + "petitioner:x:1001:1001::/home/petitioner:/bin/bash\n", timedatectl="no",
+             systemctl="disabled", vcgencmd="throttled=0x50005", findmnt="/dev/mmcblk0p2")
+    with open(units / "spacer-arbiter.service", "a") as f:
+        f.write("# of last month\n")
+    r.env["ARBITER_LATENCY_S"] = "0.000001"
     bad = check("ecash")
+    for said in ("log in here and reach the gateway's port: petitioner. ", "low voltage", "on an SD card",
+                 "spacer-arbiter.service does not start", "set ARBITER_LATENCY_S to 0.5"):
+        assert said in bad.stdout, (said, bad.stdout)
     for said in ('manage_bitcoin SENDING ended as "unknown"', "1,003 sats went to the mint", "last try 2026-12-25"):
         assert said in bad.stdout, bad.stdout
     assert "FUNDING" not in bad.stdout, bad.stdout
-    assert bad.returncode == 1 and bad.stdout.count("\nFIX") == 5, bad.stdout + bad.stderr
-    for problem in ("not signet", "max_amount_sats", "chmod 700", "not version", "mint does not answer"):
+    assert bad.returncode == 1 and bad.stdout.count("\nFIX") == 7, bad.stdout + bad.stderr
+    for problem in ("not signet", "max_amount_sats", "chmod 700", "not version", "mint does not answer",
+                    "clock is not set", "spacer-arbiter.service is not from this version"):
         assert problem in bad.stdout, (problem, bad.stdout)
     assert len(r.events()) == before, "the check wrote to the audit log"
 
@@ -1112,25 +1194,51 @@ def settings_file(rig):
     assert f"ExecStart={root}/bin/arbiter" in unit and "User=arbiter" not in unit, unit
 
 
+def _audit(r, root, name, *args):
+    """One of the operator's audit scripts: what it says."""
+    done = r.shell(root / "ops/audit" / name, *args)
+    assert done.returncode == 0 and not done.stderr, (name, done.stdout, done.stderr)
+    return done.stdout
+
+
 @case
 def operator_scripts(rig):
     """Deploying, snapshots and the audit scripts work with Debian's shell."""
     r = rig()
+    # The operator's own git settings do not get in the way.
+    hook = r.dir / "home/hooks/pre-commit"
+    hook.parent.mkdir()
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    (r.dir / "home/.gitconfig").write_text(
+        f"[user]\nname = Somebody\n[commit]\ngpgsign = true\n[core]\nhooksPath = {hook.parent}\n"
+    )
     root = _deployed(r)
 
     def audit(name, *args):
-        done = r.shell(root / "ops/audit" / name, *args)
-        assert done.returncode == 0 and not done.stderr, (name, done.stdout, done.stderr)
-        return done.stdout
+        return _audit(r, root, name, *args)
 
-    assert "RUNNING (" in audit("arb-status") and "NONE" in audit("arb-status")
-    assert "0 flags" in audit("arb-anomalies").replace("1 commit at", "") or time.localtime().tm_hour < 6
+    said = audit("arb-status")
+    assert " RUNNING (" in said and "NONE" in said, said
+    mark = root / "state/snapshot-ran"
+    os.utime(mark, (time.time() - 600,) * 2)
+    assert "NOT RUNNING" in audit("arb-status")
     # An edit, and the snapshot of it, also after a power cut.
     (root / "config/ecash.yaml").write_text("ecash_allowance_sats: 7\n")
-    lock = root / ".git/index.lock"
-    lock.write_text("")
-    os.utime(lock, (time.time() - 3600,) * 2)
+    for name in ("index.lock", "HEAD.lock", r.git(root, "symbolic-ref", "HEAD").strip() + ".lock"):
+        lock = root / ".git" / name
+        lock.write_text("")
+        os.utime(lock, (time.time() - 3600,) * 2)
+    r.env["GIT_TRACE2_EVENT"] = str(r.dir / "git-trace")
     assert r.shell(root / "ops/snapshot.sh").returncode == 0
+    del r.env["GIT_TRACE2_EVENT"]
+    assert time.time() - mark.stat().st_mtime < 60
+    # git has waited until the new files are on the disk ...
+    waits = [e for e in r._lines(r.dir / "git-trace") if e.get("category") == "fsync"]
+    assert sum(int(e["count"]) for e in waits) >= 4, waits
+    # ... nobody else can read them, and they do not say who the operator is.
+    assert not [p for p in (root / ".git/objects").rglob("*") if p.is_file() and p.stat().st_mode & 0o077]
+    assert r.git(root, "log", "-1", "--format=%an %ae %cn %ce").split() == ["snapshot", "snapshot@localhost"] * 2
     minute = time.strftime("%Y-%m-%d %H:%M")
     for said in (audit("arb-today"), audit("arb-since", time.strftime("%Y-%m-%d")), audit("arb-config-only")):
         assert "config/ecash.yaml" in said, said
@@ -1141,12 +1249,97 @@ def operator_scripts(rig):
     _deployed(r)
     assert (root / "config/ecash.yaml").read_text() == "ecash_allowance_sats: 7\n"
     assert r.git(root, "rev-parse", "HEAD") == before, r.git(root, "show", "--stat", "HEAD")
+    # Neither credentials nor the state are for the history.
+    for name in ("state/x", "ecash/own/wallet", "lnd/admin.macaroon", "config/admin.macaroon", "config/tls.cert"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("x")
+    assert r.shell(root / "ops/snapshot.sh").returncode == 0
+    assert r.git(root, "rev-parse", "HEAD") == before, r.git(root, "show", "--stat", "HEAD")
     # Nothing is snapshotted into a clone that could be pushed.
     r.git(root, "remote", "add", "origin", "https://example.test/spacer.git")
     (root / "config/ecash.yaml").write_text("ecash_allowance_sats: 8\n")
     refused = r.shell(root / "ops/snapshot.sh")
     assert refused.returncode == 1 and "without a remote" in refused.stderr, refused
-    assert r.shell(REPO / "arbiter/ops/deploy.sh", root).returncode == 1
+    refused = r.shell(REPO / "arbiter/ops/deploy.sh", root)
+    assert refused.returncode == 1 and refused.stderr.startswith("deploy: "), refused
+
+
+@case
+def anomalies(rig):
+    """arb-anomalies shows what does not fit, and an update alone is not that."""
+    r = rig()
+    root = _deployed(r)
+
+    def snapshot(**files):
+        for name, text in files.items():
+            (root / name.replace("__", "/")).write_text(text)
+        assert r.shell(root / "ops/snapshot.sh").returncode == 0
+
+    def flags():
+        r.env["ARB_NIGHT_START"], r.env["ARB_NIGHT_END"] = night
+        return [line for line in _audit(r, root, "arb-anomalies").splitlines() if line.startswith("  FLAG  ")]
+
+    now = time.localtime()
+    night = str(now.tm_hour + 1), "24"  # not now
+    # An update records the operator's last edit first, on its own.
+    snapshot(src__VERSION="last month's\n")
+    (root / "config/ecash.yaml").write_text("ecash_allowance_sats: 7\n")
+    _deployed(r)
+    assert flags() == [], flags()
+    shown = [set(c.split()) for c in r.git(root, "log", "-2", "--name-only", "--format=%x00").split("\0") if c.strip()]
+    assert shown == [{"src/VERSION"}, {"config/ecash.yaml"}], shown
+
+    snapshot(bin__tui="something else\n")
+    snapshot(src__VERSION="this one\n", config__ecash_yaml="x")
+    (root / "config/ecash_yaml").unlink()
+    found = "".join(flags())
+    assert "1 bin/ swap" in found and "1 commit mixing" in found and "unusual" not in found, found
+    night = str(now.tm_hour), str(now.tm_hour + 1)
+    assert "at unusual hours" in "".join(flags()) or time.localtime().tm_hour != now.tm_hour
+    # A commit made while the clock was behind does not hide the others.
+    edits = _audit(r, root, "arb-today").count("config edit")
+    r.env["GIT_COMMITTER_DATE"] = f"{int(time.time()) - 30 * 86400} +0000"
+    snapshot(config__a="x")
+    del r.env["GIT_COMMITTER_DATE"]
+    assert _audit(r, root, "arb-today").count("config edit") == edits
+    assert _audit(r, root, "arb-since", time.strftime("%Y-%m-%d")).count("config edit") == edits
+    assert "1 bin/ swap" in "".join(flags())
+
+
+@case
+def deploy_does_no_damage(rig):
+    """deploy.sh refuses a directory with something else in it, and one whose arbiter runs."""
+    r = rig()
+    home = r.dir / "home"
+    (home / "src").mkdir()
+    (home / "src/thesis.txt").write_text("three years of work\n")
+    before = sorted(home.rglob("*"))
+    refused = r.shell(REPO / "arbiter/ops/deploy.sh", home)
+    assert refused.returncode == 1 and "something else" in refused.stderr, refused
+    assert sorted(home.rglob("*")) == before
+
+    root = _deployed(r)
+    (root / "src/VERSION").write_text("last month's\n")
+    with open(root / "state/state.db.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        refused = r.shell(REPO / "arbiter/ops/deploy.sh", root)
+    assert refused.returncode == 1 and "stop the arbiter first" in refused.stderr, refused
+    assert (root / "src/VERSION").read_text() == "last month's\n"
+
+    # A damaged history does not stand in the way of an update, and
+    # arb-status says what to do about it.
+    for part in (root / ".git/objects").glob("??/*"):
+        part.chmod(0o600)
+        part.write_bytes(b"")
+    done = r.shell(REPO / "arbiter/ops/deploy.sh", root)
+    assert done.returncode == 0 and "not recorded" in done.stderr, done
+    assert (root / "src/VERSION").read_text() != "last month's\n"
+    told = r.shell(root / "ops/audit/arb-status")
+    assert told.returncode == 1 and "DAMAGED" in told.stdout, told
+    [advice] = [line for line in told.stdout.splitlines() if "git init" in line]
+    (r.dir / "advice.sh").write_text(advice)
+    assert r.shell(r.dir / "advice.sh").returncode == 0
+    assert "NONE" in _audit(r, root, "arb-status")
 
 
 @case
