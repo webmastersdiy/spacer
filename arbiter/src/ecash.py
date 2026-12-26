@@ -194,7 +194,8 @@ def _run(*args, wallet="own", typed=None):
             cmd,
             capture_output=True,
             input=typed or "",
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_timeout_s(),
             check=False,
             # Ctrl-C in the arbiter's terminal goes to the arbiter only.

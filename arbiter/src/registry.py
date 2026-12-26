@@ -742,7 +742,7 @@ def _reload():
     try:
         stamp = _file_stamp()
         if stamp != _stamp:
-            _entries = _parse(_path.read_text())
+            _entries = _parse(_path.read_text(encoding="utf-8"))
             _stamp = stamp
     except FileNotFoundError:
         _entries = []
@@ -800,7 +800,7 @@ def _persist(entries):
         prefix=".destinations.", suffix=".yaml.tmp", dir=str(_path.parent)
     )
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())

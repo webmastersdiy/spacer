@@ -119,10 +119,9 @@ elif me == "lncli":
                           "chains": [{{"chain": "bitcoin", "network": {{"main": "mainnet"}}.get(chain, chain)}}]}}))
     elif words[0] == "walletbalance":
         print(json.dumps({{"total_balance": str(conf.get("wallet_sats", 50000))}}))
-    elif words[0] == "channelbalance":
-        print(json.dumps({{"local_balance": {{"sat": str(conf.get("channel_sats", 50000))}}, "remote_balance": {{"sat": "50000"}}}}))
     elif words[0] == "listchannels":
-        print(json.dumps({{"channels": [{{"remote_balance": str(conf.get("room_sats", 50000) + 1000),
+        print(json.dumps({{"channels": [{{"capacity": str(conf.get("channel_sats", 100000)),
+                                       "remote_balance": str(conf.get("room_sats", 50000) + 1000),
                                        "remote_constraints": {{"chan_reserve_sat": "1000"}}}}]}}))
     elif words[0] == "listchaintxns":
         print(json.dumps({{"transactions": [{{"tx_hash": "cd" * 32, "total_fees": str(conf.get("fee_sat", 200))}}]}}))
@@ -731,6 +730,17 @@ def node_down_at_start(rig):
 
 
 @case
+def too_many_at_once(rig):
+    """A petitioner cannot fill the line: at most 20 approved actions wait."""
+    r = rig(mode="ecash", ARBITER_LATENCY_S="0.02")
+    r.start()
+    handles = [r.ask(op="defund_ecash", token=f"cashuBspent_{n}")["handle"] for n in range(5000, 5030)]
+    assert len(set(handles)) == 30
+    refused = r.events("decision_refuse_busy")
+    assert 5 <= len(refused) <= 10, len(refused)
+
+
+@case
 def second_arbiter(rig):
     """A second arbiter started by mistake gives up and touches nothing."""
     r = rig()
@@ -964,8 +974,22 @@ def settings_that_make_no_sense(rig):
 
 
 @case
+def another_network_in_the_same_directory(rig):
+    """What waits on one network is never paid on another."""
+    r = rig()
+    token = r.register(ADDRESS_A)
+    r.start()
+    r.send_bitcoin(token)
+    r.power_cut()
+    r.env["SPACER_NETWORK"] = "mainnet"
+    r.node(chain="main")
+    _does_not_start(r, "belongs to signet")
+    assert not r.payments(), r.payments()
+
+
+@case
 def clock_that_is_behind(rig):
-    """With a clock behind its own audit log the arbiter does not start."""
+    """With a clock behind its own audit log nothing starts and nothing is registered."""
     r = rig()
     r.start()
     r.power_cut()
@@ -973,7 +997,14 @@ def clock_that_is_behind(rig):
     tomorrow = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400))
     with open(log, "a") as f:
         f.write(json.dumps({"ts": tomorrow, "event": "x", "payload": {}}) + "\n")
+    try:
+        r.register(ADDRESS_A)
+        raise SystemError("it was registered")
+    except AssertionError as e:
+        assert "the clock says" in str(e), e
     _does_not_start(r, "the clock says")
+    log.rename(log.with_name("audit-wrong-clock.log"))
+    r.start()
 
 
 @case

@@ -23,7 +23,6 @@ import signal
 import sqlite3
 import sys
 import threading
-import time
 
 import audit
 import executor
@@ -52,6 +51,9 @@ import timing  # noqa: F401  (registers pending_actions, pending_results)
 
 _MODES = ("onchain", "lightning", "full", "ecash")
 
+# The network of the first start.
+state.register_schema("CREATE TABLE IF NOT EXISTS network (name TEXT NOT NULL);")
+
 
 def check_settings():
     """Return the settings that decide about money. Raise ValueError
@@ -76,17 +78,18 @@ def check_settings():
     return {"network": network.current().name, "mode": mode, **fees}
 
 
-def _check_clock():
-    """Every delay is measured with the clock of this computer. A
-    Raspberry Pi keeps none while it is off: it starts with an old time
-    and learns the right one from the network, maybe after us."""
-    last, now = audit.last_time(), time.time()
-    if last is not None and now < last - 60:
-        def show(t):
-            return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t))
+def _check_network(name):
+    """What is in the state directory belongs to one network: payments
+    that wait, eCash that is out, the balance shown last. On another one
+    it would be wrong, and on mainnet that costs money."""
+    with state.connect() as conn:
+        first = conn.execute("SELECT name FROM network").fetchone()
+        if first is None:
+            conn.execute("INSERT INTO network (name) VALUES (?)", (name,))
+    if first is not None and first[0] != name:
         raise ValueError(
-            f"the clock says {show(now)}, but the audit log goes on until "
-            f"{show(last)}. Set the clock, then start again"
+            f"SPACER_NETWORK={name}, but {state.path()} belongs to {first[0]}. "
+            "Every network needs an arbiter directory of its own"
         )
 
 
@@ -104,8 +107,9 @@ def _start(host, port, latency_target):
     state.configure()
     state.claim()
     audit.configure()
-    _check_clock()
+    audit.check_clock()
     state.migrate()
+    _check_network(settings["network"])
     registry.configure()
     server = gateway.make_server(host, port, latency_target)
     audit.record("arbiter_start", settings)

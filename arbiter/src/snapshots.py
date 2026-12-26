@@ -170,10 +170,7 @@ def _read_backend(op):
         # Advanced extension only; the sweep never asks for this op in
         # onchain mode (_active_read_ops).
         import lnd
-        raw = lnd.channelbalance()
-        local = int(raw.get("local_balance", {}).get("sat", "0"))
-        remote = int(raw.get("remote_balance", {}).get("sat", "0"))
-        return local + remote
+        return lnd.capacity_sats()
     raise ValueError(f"unknown read op {op!r}")
 
 
@@ -355,7 +352,7 @@ while [ $# -gt 0 ]; do
 done
 case "$1" in
   walletbalance) printf '{"total_balance":"60000","confirmed_balance":"60000","unconfirmed_balance":"0"}';;
-  channelbalance) printf '{"local_balance":{"sat":"50000","msat":"0"},"remote_balance":{"sat":"30000","msat":"0"}}';;
+  listchannels) printf '{"channels":[{"capacity":"50000"},{"capacity":"30000"}]}';;
   *) echo "fake lncli: unknown $1" >&2; exit 64;;
 esac
 """

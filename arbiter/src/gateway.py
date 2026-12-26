@@ -135,10 +135,10 @@ REQUEST_TIME_S = 10.0
 # exhaustion probes and runaway deserialization. The big one is for
 # defund_ecash, whose request body carries a serialized V4 cashuB
 # token (doc 07 §3 build note): a petty-cash float's token is a few
-# hundred bytes to a few KiB. Every other request is far smaller, and
-# it is copied into the audit log whole.
+# hundred bytes to a few KiB. Every other request has about 100 bytes,
+# and all of it goes into the audit log.
 MAX_REQUEST_BYTES = 65536
-MAX_PLAIN_REQUEST_BYTES = 2048
+MAX_PLAIN_REQUEST_BYTES = 512
 
 # A single uniform body for every refusal so the response itself does
 # not leak which step refused (parse failure, a read without a snapshot,
@@ -146,6 +146,11 @@ MAX_PLAIN_REQUEST_BYTES = 2048
 # differentiates the cause for the operator.
 _REFUSED = {"status": "refused"}
 _NOT_YET = {"status": "not_yet"}
+
+# So many approved actions wait at the same time, and no more. They run
+# one after the other and some take minutes, so a petitioner could keep
+# all others waiting for days with worthless eCash tokens.
+MAX_WAITING_ACTIONS = 20
 
 
 class _RequestBytes(io.RawIOBase):
@@ -250,11 +255,11 @@ def _decide(request):
     op = request["op"]
     try:
         # On disk before anything is done about it. The full request, not
-        # just the op. Everything the petitioner sends is by definition
-        # petitioner-known (the AI chose it), so the complete request -
-        # amount, recipient_token, poll handle, defund token - is safe to
-        # surface in the operator console's petitioner-known (left) column
-        # and is useful forensic detail in the audit log.
+        # just the op (audit.py shortens eCash). Everything the petitioner
+        # sends is by definition petitioner-known (the AI chose it), so
+        # amount, recipient_token and poll handle are safe to surface in
+        # the operator console's petitioner-known (left) column and useful
+        # forensic detail in the audit log.
         audit.record("request_received", request)
         audit.hold()
         return _route(request)
@@ -444,16 +449,21 @@ def _parse_request(raw):
     except Exception:
         return None
     # Strict shape: a JSON object with a string `op` field, and nothing
-    # in it but strings and whole numbers (true, 1.0 and NaN are not).
-    # Any other shape is refused at the boundary; this is the only
-    # deserialization the gateway performs on petitioner input (§4.1: no
-    # untrusted deserialization beyond what the protocol strictly
-    # requires).
+    # in it but strings of printable ASCII and whole numbers (true, 1.0
+    # and NaN are not). Any other shape is refused at the boundary; this
+    # is the only deserialization the gateway performs on petitioner
+    # input (§4.1: no untrusted deserialization beyond what the protocol
+    # strictly requires).
     if not isinstance(obj, dict) or not isinstance(obj.get("op"), str):
         return None
     if any(type(value) not in (str, int) for value in obj.values()):
         return None
-    if len(raw) > MAX_PLAIN_REQUEST_BYTES and obj["op"] != "defund_ecash":
+    strings = [*obj, *(value for value in obj.values() if type(value) is str)]
+    if not all(s.isascii() and s.isprintable() for s in strings):
+        return None
+    if len(raw) > MAX_PLAIN_REQUEST_BYTES and (
+        obj["op"] != "defund_ecash" or set(obj) != {"op", "token"}
+    ):
         return None
     return obj
 
@@ -746,6 +756,9 @@ def _enqueue_write_and_ack(op, params):
     landed, hold_s) rather than inferring it later from the executed
     event's timestamp. Operator-side only; the petitioner sees just
     the received-ack."""
+    if timing.waiting_actions() >= MAX_WAITING_ACTIONS:
+        audit.record("decision_refuse_busy", {"op": op, "waiting": MAX_WAITING_ACTIONS})
+        return _defer_rejection_and_ack(op)
     handle = _new_handle()
     try:
         ready_at = timing.enqueue_action(handle, op, params)
@@ -1199,6 +1212,14 @@ if __name__ == "__main__":
     [(handle, op, params)] = timing.due_actions(now=time.time() + 60.0)
     assert (handle, params["recipient_token"]) == (ack["handle"], token), params
 
+    # Too many are waiting: the same again.
+    MAX_WAITING_ACTIONS = 1
+    ack, _ = ask({"op": "manage_bitcoin", "recipient_token": token, "amount_sats": 1000})
+    MAX_WAITING_ACTIONS = 20
+    assert ack == {"status": "received", "handle": ack["handle"]}, ack
+    assert "decision_refuse_busy" in names() and timing.waiting_actions() == 1
+    assert outcome(ack["handle"]) == {"status": "result", "result": {"status": "failed"}}
+
     # Something breaks at a gate: the same again.
     real_matches = standing_approvals.matches
     standing_approvals.matches = lambda *a: 1 / 0
@@ -1216,11 +1237,16 @@ if __name__ == "__main__":
         '{"op": "poll", "handle": ["a"]}', "[" * 2000,
         {"op": "poll", "handle": "x" * MAX_PLAIN_REQUEST_BYTES},
         {"op": "defund_ecash", "token": "x" * MAX_REQUEST_BYTES},
+        {"op": "defund_ecash", "token": "x" * 9000, "more": 1},
+        {"op": "poll", "handle": "\ud800"}, {"op": "poll", "handle": "\x7f"},
+        {"op": "smoke_ping", "\n": 1},
     ):
         assert ask(raw)[0] == {"status": "refused"}, raw
     assert ask({"op": "query_balance"}, Origin="http://example.com")[0] == {"status": "refused"}
-    # A big defund token is a proper request.
-    assert ask({"op": "defund_ecash", "token": "x" * 9000})[0]["status"] == "received"
+    # A big defund token is a proper request, but no big log entry.
+    size = (tmp / "audit.log").stat().st_size
+    assert ask({"op": "defund_ecash", "token": "x" * 60000})[0]["status"] == "received"
+    assert (tmp / "audit.log").stat().st_size - size < 1500
 
     # Read path (doc 15): before the first refresh there is nothing to
     # serve. Then the stored value goes out verbatim, with the snapshot's
@@ -1238,8 +1264,7 @@ if __name__ == "__main__":
     poll = {"op": "poll", "handle": "smoke_handle"}
     assert ask(poll)[0] == {"status": "result", "result": {"txid": "deadbeef"}}
     assert ask(poll)[0] == {"status": "not_yet"}
-    for other in ({"op": "poll", "handle": "never_existed"}, {"op": "poll"},
-                  {"op": "poll", "handle": "\ud800"}):
+    for other in ({"op": "poll", "handle": "never_existed"}, {"op": "poll"}):
         assert ask(other)[0] == {"status": "not_yet"}, other
     for event in ("result_poll_ok", "result_poll_throttled", "result_poll_unknown",
                   "decision_poll_bad_input"):

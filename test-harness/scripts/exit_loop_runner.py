@@ -238,13 +238,13 @@ case "$1" in
         ;;
     esac
     ;;
-  channelbalance)
+  listchannels)
     case "$scenario" in
       no-channels)
-        printf '{"local_balance":{"sat":"0","msat":"0"},"remote_balance":{"sat":"0","msat":"0"}}'
+        printf '{"channels":[]}'
         ;;
       *)
-        printf '{"local_balance":{"sat":"50000","msat":"50000000"},"remote_balance":{"sat":"30000","msat":"30000000"}}'
+        printf '{"channels":[{"capacity":"50000"},{"capacity":"30000"}]}'
         ;;
     esac
     ;;
@@ -1423,8 +1423,8 @@ VARIANTS = [
             "the same treatment as balance - capacity changes are "
             "public funding/closing txs, so their timestamps are "
             "maximally identifying). The refresh reads "
-            "lnd.channelbalance() via the fake lncli (local=50000, "
-            "remote=30000), aggregates to 80000, presents (T0 no-op), "
+            "lnd.capacity_sats() via the fake lncli (two channels, "
+            "50000 and 30000), presents their sum (T0 no-op), "
             "grids, and stores; the read serves it verbatim and audit-"
             "logs capacity_served (+ age), with capacity_read gone. "
             "Per-channel detail is suppressed (aggregate-by-default, "

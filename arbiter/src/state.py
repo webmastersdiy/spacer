@@ -31,14 +31,21 @@ _lock = RLock()
 _path = None
 _schemas = []
 _claim = None
+_conn = None
+_conn_file = None  # which file that is (_file_id)
+_busy = False
 
 
 def configure(path=None):
     """Set the database path. If path is None, falls back to STATE_DB_PATH
     env var, then DEFAULT_PATH. Idempotent."""
-    global _path
-    _path = Path(path or os.environ.get("STATE_DB_PATH", DEFAULT_PATH))
-    _path.parent.mkdir(parents=True, exist_ok=True)
+    global _path, _conn
+    with _lock:
+        if _conn is not None:
+            _conn.close()
+            _conn = None
+        _path = Path(path or os.environ.get("STATE_DB_PATH", DEFAULT_PATH))
+        _path.parent.mkdir(parents=True, exist_ok=True)
 
 
 def claim():
@@ -66,45 +73,56 @@ def register_schema(sql):
 def migrate():
     """Apply every registered schema fragment. Safe to call repeatedly:
     idempotent fragments produce no change on re-application."""
-    if _path is None:
-        configure()
-    with _lock:
-        conn = sqlite3.connect(_path, isolation_level=None)  # autocommit
-        try:
-            conn.execute("PRAGMA journal_mode = WAL")
-            for sql in _schemas:
-                conn.executescript(sql)
-        finally:
-            conn.close()
+    with connect() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        for sql in _schemas:
+            conn.executescript(sql)
+
+
+def _file_id():
+    st = os.stat(_path)
+    return st.st_dev, st.st_ino
 
 
 @contextmanager
 def connect():
-    """Yield a sqlite3 connection. Commits on successful exit, rolls
-    back on exception, closes either way.
+    """Yield the sqlite3 connection. Commits on successful exit, rolls
+    back on exception. Must not be nested: there is one transaction.
 
-    One connection at a time in this process. SQLite could sort that out
-    itself, but before version 3.51.3 (Debian 13 has 3.46.1) two WAL
-    connections that write or clean up at the same instant can, rarely,
-    damage the database.
+    There is only one connection in this process, and it stays open.
+    Closing the last one makes SQLite tidy up the file, and a commit that
+    costs one wait for the disk costs three or more; an SD card is slow
+    enough for the petitioner to see that. And before version 3.51.3
+    (Debian 13 has 3.46.1) two connections that write or tidy up at the
+    same instant can, rarely, damage the database.
 
     synchronous = FULL: a commit returns only when it is on disk. In
     WAL mode some builds of SQLite default to less, and then a power
     cut can take back the record that a payment was started."""
+    global _conn, _conn_file, _busy
     if _path is None:
         configure()
     with _lock:
-        conn = sqlite3.connect(_path, timeout=30)
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA synchronous = FULL")
+        if _busy:
+            raise RuntimeError("state.connect() inside state.connect()")
+        if _conn is not None and not (_path.exists() and _file_id() == _conn_file):
+            # What is written to a file that is gone is lost.
+            _conn.close()
+            _conn = None
+        if _conn is None:
+            _conn = sqlite3.connect(_path, timeout=30, check_same_thread=False)
+            _conn.execute("PRAGMA foreign_keys = ON")
+            _conn.execute("PRAGMA synchronous = FULL")
+            _conn_file = _file_id()
+        _busy = True
         try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
+            yield _conn
+            _conn.commit()
+        except BaseException:
+            _conn.rollback()
             raise
         finally:
-            conn.close()
+            _busy = False
 
 
 def path():
@@ -150,6 +168,30 @@ if __name__ == "__main__":
     with connect() as c:
         n = c.execute("SELECT COUNT(*) FROM smoke").fetchone()[0]
     assert n == 2, f"rollback failed: row count is {n}, expected 2"
+    # A commit waits for the disk (2 is FULL), but does not tidy up the
+    # file each time: the write-ahead log is still there.
+    with connect() as c:
+        assert c.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert c.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert Path(f"{tmp}-wal").stat().st_size > 0
+    # Two at once would share a transaction.
+    try:
+        with connect(), connect():
+            raise SystemExit("FAIL: nested")
+    except RuntimeError:
+        pass
+    # A file that somebody took away is not written to any more.
+    tmp.rename(tmp.with_suffix(".old"))
+    try:
+        with connect() as c:
+            c.execute("INSERT INTO smoke (label) VALUES (?)", ("delta",))
+        raise SystemExit("FAIL: written to a file that is gone")
+    except sqlite3.OperationalError as e:
+        assert "no such table" in str(e), e
+    configure(tmp)
+    for leftover in tmp.parent.glob(tmp.name + "*"):
+        leftover.unlink()
+    tmp.with_suffix(".old").rename(tmp)
 
     # One arbiter at a time, and the next one when it has ended.
     other = [sys.executable, "-c", "import state; state.configure(); state.claim()"]

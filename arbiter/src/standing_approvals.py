@@ -34,13 +34,16 @@ question):
                                    #           fails any bounded rule)
       rationale: Daily coffee...   # optional: operator free-text
 
-A typo must never approve more than the operator meant. So a rule with
-a misspelled key or a missing or unreadable limit approves nothing, and
-a file with a line out of place approves nothing at all. Both are
-audit-logged.
+The first rule for the op and the destination decides, with its limit.
+What it does not allow, no rule further down can allow: so a narrow
+rule on top is a real limit, also with a broad one below it.
 
-Precedence: first matching rule wins (top-down file order). The
-operator keeps the file short by hand (GLOSSARY caveat: "long
+A typo must never approve more than the operator meant. A rule that is
+skipped because of a typo could be the narrow one, so with anything in
+the file that does not make sense, nothing is approved at all, and the
+audit log says why.
+
+The operator keeps the file short by hand (GLOSSARY caveat: "long
 config means a small surface of real human oversight"), so a linear
 scan is fast and obvious.
 
@@ -51,6 +54,7 @@ import os
 from pathlib import Path
 
 import audit
+import registry
 
 
 # Path resolved on every call so tests can swap files without
@@ -62,6 +66,8 @@ DEFAULT_PATH = (
 )
 
 _RULE_KEYS = {"op", "destination", "max_amount_sats", "rationale"}
+_REGISTRY_OPS = {"manage_bitcoin", "manage_lightning"}
+_ECASH_OPS = {"fund_ecash", "defund_ecash"}
 
 
 def _config_path():
@@ -70,7 +76,8 @@ def _config_path():
 
 
 def matches(op, destination, amount_sats):
-    """Return True iff some rule in the config matches.
+    """Return True iff the first rule for this op and destination allows
+    the amount.
 
     `op` is the wire op string (e.g., "manage_bitcoin").
     `destination` is the resolved recipient token (post-registry),
@@ -86,30 +93,21 @@ def matches(op, destination, amount_sats):
     Missing or unreadable config = no rule matches = False. The
     safe default is to HITL.
     """
-    rules = _load_rules()
-    for rule in rules:
-        if _rule_matches(rule, op, destination, amount_sats):
-            audit.record(
-                "standing_approval_match",
-                {"op": op, "rationale": rule.get("rationale")},
-            )
-            return True
-    return False
-
-
-def _rule_matches(rule, op, destination, amount_sats):
-    if rule.get("op") != op:
-        return False
-    rule_dest = rule.get("destination")
-    if rule_dest != "any" and rule_dest != destination:
-        return False
-    if "max_amount_sats" in rule:
-        # Unknown amount fails any rule with a bound: better to
-        # HITL than to wave through a request whose magnitude
-        # the gateway could not check.
-        if amount_sats is None or amount_sats > rule["max_amount_sats"]:
+    for rule in _load_rules():
+        if rule["op"] != op or rule["destination"] not in ("any", destination):
+            continue
+        limit = rule.get("max_amount_sats")
+        # An unknown amount fails any rule with a bound: better to HITL
+        # than to wave through a request whose magnitude the gateway
+        # could not check.
+        if limit is not None and (amount_sats is None or amount_sats > limit):
             return False
-    return True
+        audit.record(
+            "standing_approval_match",
+            {"op": op, "rationale": rule.get("rationale")},
+        )
+        return True
+    return False
 
 
 def _checked(rule):
@@ -123,6 +121,15 @@ def _checked(rule):
     if unknown:
         raise ValueError(f"unknown key: {', '.join(sorted(unknown))}")
     rule = dict(rule)
+    op, destination = rule.get("op"), rule.get("destination")
+    if op not in _REGISTRY_OPS | _ECASH_OPS:
+        raise ValueError(f"unknown op: {op}")
+    if destination != "any" and op in _REGISTRY_OPS:
+        rule["destination"] = registry.normalize_token(str(destination))
+        if not registry.validate_token_format(rule["destination"]):
+            raise ValueError(f"destination {destination} is neither a token nor 'any'")
+    elif destination not in ("any", "mint"):
+        raise ValueError(f"the destination of {op} is 'mint', not {destination}")
     if rule.get("max_amount_sats") == "any":
         del rule["max_amount_sats"]
     elif "max_amount_sats" in rule:
@@ -134,9 +141,9 @@ def _checked(rule):
 
 def _load_rules():
     """Read the YAML file and return the list of rules. Any failure
-    (missing file, OSError, parse error, wrong shape) returns []
-    so the gateway HITL-parks every write. The error is audit-
-    logged for operator triage."""
+    (missing file, OSError, parse error, wrong shape, one bad rule)
+    returns [] so the gateway HITL-parks every write. The error is
+    audit-logged for operator triage."""
     path = _config_path()
     if not path.exists():
         return []
@@ -173,9 +180,10 @@ def _load_rules():
             rules.append(_checked(rule))
         except (TypeError, ValueError) as e:
             audit.record(
-                "standing_approvals_rule_ignored",
-                {"rule": number, "reason": str(e)[:200]},
+                "standing_approvals_parse_error",
+                {"reason": f"rule {number}: {e}"[:200]},
             )
+            return []
     return rules
 
 
@@ -363,15 +371,15 @@ if __name__ == "__main__":
     assert matches("manage_bitcoin", "ABCDE4", None) is True, "unbounded rule matches unknown amount"
     assert matches("defund_ecash", "mint", None) is True
 
-    # First match wins: put a narrow rule above a broad one; broad
-    # one shouldn't be consulted when narrow matches.
+    # A narrow rule on top is a limit that the broad one below it does
+    # not undo, also when the operator writes the token in lower case.
     rules = [
-        {"op": "manage_bitcoin", "destination": "ABCDE4", "max_amount_sats": 100, "rationale": "narrow"},
+        {"op": "manage_bitcoin", "destination": "abcde4", "max_amount_sats": 100, "rationale": "narrow"},
         {"op": "manage_bitcoin", "destination": "any", "max_amount_sats": 10**9, "rationale": "broad"},
     ]
     tmp.write_text(render_yaml(rules))
     assert matches("manage_bitcoin", "ABCDE4", 50) is True   # narrow rule
-    assert matches("manage_bitcoin", "ABCDE4", 500) is True  # falls through to broad
+    assert matches("manage_bitcoin", "ABCDE4", 500) is False  # not the broad one's turn
     assert matches("manage_bitcoin", "OTHER1", 500) is True  # broad rule
 
     # Parse-error / wrong-shape inputs return [] without crashing.
@@ -382,21 +390,23 @@ if __name__ == "__main__":
     tmp.write_text("approvals: 42\n")  # wrong shape: not a list
     assert matches("manage_bitcoin", "ABCDE4", 1) is False
 
-    # A limit with a typo approves nothing, instead of everything. The
-    # rule after it still works.
-    good = "  - op: manage_bitcoin\n    destination: 123456\n    max_amount_sats: 50\n"
+    # A typo in any rule, and nothing is approved: it could be the rule
+    # that was meant to hold the others back.
+    good = "  - op: manage_bitcoin\n    destination: 123452\n    max_amount_sats: 50\n"
+    tmp.write_text("approvals:\n" + good)
+    assert matches("manage_bitcoin", "123452", 50) is True
     for typo in (
-        "    max_amount_sats: 50,000\n",
-        "    max_amount_sat: 50\n",
-        "    max_amount_sats:\n",
-        "",
+        "  - op: manage_bitcoin\n    destination: ABCDE4\n    max_amount_sats: 50,000\n",
+        "  - op: manage_bitcoin\n    destination: ABCDE4\n    max_amount_sat: 50\n",
+        "  - op: manage_bitcoin\n    destination: ABCDE4\n    max_amount_sats:\n",
+        "  - op: manage_bitcoin\n    destination: ABCDE4\n",
+        "  - op: manage_bitcoin\n    destination: ABCDE5\n    max_amount_sats: 50\n",
+        "  - op: manage_bitcoin\n    max_amount_sats: 50\n",
+        "  - op: manage_bitcoins\n    destination: any\n    max_amount_sats: 50\n",
+        "  - op: fund_ecash\n    destination: ABCDE4\n    max_amount_sats: 50\n",
     ):
-        tmp.write_text(
-            "approvals:\n  - op: manage_bitcoin\n    destination: ABCDE4\n" + typo + good
-        )
-        assert matches("manage_bitcoin", "ABCDE4", 1) is False, typo
-        assert matches("manage_bitcoin", "123456", 1) is True, typo
-    # A line out of place could belong to any rule: nothing is approved.
+        tmp.write_text("approvals:\n" + typo + good)
+        assert matches("manage_bitcoin", "123452", 1) is False, typo
     for typo in (
         "   rationale: one space less\n",
         "     rationale: one space more\n",
@@ -404,11 +414,11 @@ if __name__ == "__main__":
         "max_amount_sats: 50\n    op: fund_ecash\n",
     ):
         tmp.write_text("approvals:\n" + good + typo)
-        assert matches("manage_bitcoin", "123456", 1) is False, typo
+        assert matches("manage_bitcoin", "123452", 1) is False, typo
     tmp.write_bytes(b"approvals:\n" + good.encode() + b"    rationale: caf\xe9\n")
-    assert matches("manage_bitcoin", "123456", 1) is False
-    # Four typos, asked about twice each, and all in the audit log.
-    assert tmp_audit.read_text().count("standing_approvals_rule_ignored") == 8
+    assert matches("manage_bitcoin", "123452", 1) is False
+    # The audit log says which rule it was.
+    assert tmp_audit.read_text().count('"reason":"rule 1: ') == 8
 
     print(f"OK: standing-approvals matcher round-trips at {tmp}")
     sys.exit(0)

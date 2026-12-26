@@ -659,24 +659,15 @@ The audit log differentiates the cause for operator triage. *Which*
 actions to a resolved endpoint flow through without a HITL pause is a
 separate gate - see [standing approvals](#standing-approvals).
 
-**Probing infeasibility.** An AI cannot map the destination
-universe by submitting candidate tokens in a tight loop. Four
-mechanisms compose to make the probing strategy prohibitively
-expensive in any realistic threat model:
-
-- [Action delay](#action-delay) imposes a ~12h floor on every
-  state-changing call. 100 probes is ~50 days.
-- [HITL approval](#human-in-the-loop-hitl-approval) fires on every
-  inbound call that is not a recognized op, so the operator sees
-  unusual submission patterns on the directly-attached console.
-- [One-time-use](#recipient-address-registry) enforcement means a
-  token that *does* resolve is consumed on first use; the
-  petitioner cannot re-test a successful hit to confirm it.
-- The [audit log](#audit-log) records every attempt for non-AI
-  human review, and [latency normalization](#latency-normalization)
-  collapses the per-response timing channel that would otherwise
-  let a probe distinguish "registry miss" from "registry hit but
-  pending consume" by response time.
+**Guessing tokens** is slow, not impossible. The delays hold the
+answers back, but guesses can be sent in parallel, one per
+[latency](#latency-normalization) step. At 0.25 s a day of that covers
+1 % of the 33.5 million tokens, so an unused destination is found with a
+chance of about 1 % a day. That is accepted because of what a hit is
+worth: one payment to one of the operator's own endpoints, and only
+where a [standing approval](#standing-approvals) says `any`. Where it
+names the token, a guessed one ends like an unknown one. Every guess is
+in the [audit log](#audit-log).
 
 **Refusal behavior.** Every refusal path collapses to one bit on
 the petitioner side: ok (the call proceeds) or refused. That bit is
@@ -708,8 +699,9 @@ approval. A standing approval is a rule the operator has written
 down ahead of time that lets a specific (op, destination,
 amount-band) tuple dispatch without pausing. The privacy gateway
 checks the resolved call against the standing approvals after the
-registry resolves the destination; first match wins and dispatch
-proceeds; no match parks in HITL.
+registry resolves the destination. The first rule for the op and the
+destination decides, with its limit: a broader rule further down cannot
+allow what a narrow one above it does not. No match parks in HITL.
 
 **Default-pause is the design.** The standing approvals file ships
 empty. Two reasons:

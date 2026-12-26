@@ -13,11 +13,18 @@ records a request causes depends on what was decided. So the gateway
 collects them (hold) and writes them all at once (flush): every request
 costs one fsync, and the petitioner cannot count them on its clock.
 
+Two things never get into the log whole: eCash, which is money for
+whoever reads it, and long strings, with which a petitioner could fill
+the disk.
+
 Per design-docs/origin/05--2026-05-05-0948-architecture-overview.md §4.5.
 """
 import calendar
+import errno
+import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -31,6 +38,14 @@ from threading import Lock
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / "state" / "audit.log"
 
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+# With less than this free, the log behaves as if the disk were full, and
+# nothing is paid. The rest is for others on it that must not run out of
+# space in the middle of something: this arbiter's database, the node.
+RESERVE_BYTES = 10 ** 9
+
+_LONGEST = 500
+_ECASH = re.compile(r"cashu[AB][\w+/=-]{20,}")
 
 _lock = Lock()
 _fd = None
@@ -52,6 +67,25 @@ def configure(path=None):
         _path = target
 
 
+def _shorten(text):
+    """Enough to tell one string from the others."""
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"{text[:16]}...({len(text)} characters, sha256 {digest[:16]})"
+
+
+def _printable(value):
+    """The value as it may be written down."""
+    if isinstance(value, dict):
+        return {key: _printable(v) for key, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_printable(v) for v in value]
+    if isinstance(value, str):
+        value = _ECASH.sub(lambda token: _shorten(token[0]), value)
+        if len(value) > _LONGEST:
+            value = _shorten(value)
+    return value
+
+
 def record(event, payload=None, sync=True):
     """Append one record. event is a short string (e.g., "request_received",
     "decision_allow", "decision_deny"); payload must be JSON-serializable.
@@ -65,7 +99,7 @@ def record(event, payload=None, sync=True):
         {
             "ts": time.strftime(_TIME_FORMAT, time.gmtime()),
             "event": event,
-            "payload": payload or {},
+            "payload": _printable(payload or {}),
         },
         separators=(",", ":"),
         sort_keys=True,
@@ -97,6 +131,9 @@ def _append(lines, sync):
     # The lock serializes the writers in this process; the arbiter is
     # single-process by design (§4.1).
     with _lock:
+        disk = os.fstatvfs(_fd)
+        if disk.f_bavail * disk.f_frsize < RESERVE_BYTES:
+            raise OSError(errno.ENOSPC, "less than 1 GB is free on the disk")
         # A power cut or a full disk can leave half a line behind. End
         # it, or this record would be glued to it and lost with it.
         size = os.fstat(_fd).st_size
@@ -121,12 +158,29 @@ def last_time():
     return None
 
 
+def check_clock():
+    """Raise ValueError if the clock is behind this log. Every delay and
+    every expiry is measured with it. A Raspberry Pi keeps no time while
+    it is off: it starts with an old one and learns the right one from
+    the network, maybe after us."""
+    last, now = last_time(), time.time()
+    if last is not None and now < last - 60:
+        def show(t):
+            return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t))
+        raise ValueError(
+            f"the clock says {show(now)}, but the audit log goes on until {show(last)}. "
+            f"Set the clock. If the log is wrong, rename {_path} and keep it"
+        )
+
+
 def complain(message):
     """The last resort when the log itself cannot be written: stderr,
     which systemd keeps. It may be gone, too (a closed terminal), and
-    that must not stop anybody."""
+    that must not stop anybody. A message can quote the petitioner, so
+    nothing in it may reach the terminal as a command."""
     try:
-        print(f"audit log: {message}", file=sys.stderr, flush=True)
+        text = ascii(_printable(str(message)))[1:-1]
+        print(f"audit log: {text}", file=sys.stderr, flush=True)
     except (OSError, ValueError):
         pass
 
@@ -167,8 +221,17 @@ if __name__ == "__main__":
     with open(tmp, "a") as f:
         f.write('{"ts":"2001-01-01T00:00:00Z","event":"to')
     assert abs(last_time() - time.time()) < 5, last_time()
+    check_clock()
+    time_time, time.time = time.time, lambda: time_time() - 120
+    try:
+        check_clock()
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+    time.time = time_time
     configure(tmp.with_suffix(".empty"))
     assert last_time() is None
+    check_clock()
     _path.unlink()
     configure(tmp)
     record("smoke_test", {"sequence": 10})
@@ -190,6 +253,30 @@ if __name__ == "__main__":
     record("smoke_test", {"sequence": 9})
     assert len(synced) == 2
     os.fsync = os_fsync
+
+    # eCash and long strings leave a trace, but not themselves.
+    token = "cashuBo2F0gaJhaUgA2k" + "x" * 900
+    record("smoke_test", {"a": {"token": token}, "b": ["it says " + token], "c": "y" * 501, "d": "z" * 500})
+    payload = json.loads(tmp.read_text().splitlines()[-1])["payload"]
+    assert payload["a"]["token"].startswith("cashuBo2F0gaJhaU...(920 characters, sha256 "), payload
+    assert payload["b"] == ["it says " + payload["a"]["token"]] and len(payload["c"]) < 80, payload
+    assert payload["d"] == "z" * 500 and "x" * 20 not in str(payload), payload
+
+    # The last gigabyte belongs to others.
+    reserve, RESERVE_BYTES = RESERVE_BYTES, 10 ** 18
+    try:
+        record("smoke_test", {"sequence": 11})
+        raise AssertionError("expected OSError")
+    except OSError as e:
+        assert e.errno == errno.ENOSPC
+    RESERVE_BYTES = reserve
+
+    # Nothing in a complaint can move the cursor or start a new line.
+    import contextlib
+    import io
+    with contextlib.redirect_stderr(io.StringIO()) as said:
+        complain("it's \x1b[2J\n" + token)
+    assert said.getvalue().startswith("audit log: it's \\x1b[2J\\ncashuBo2F0gaJhaU...(920"), said.getvalue()
 
     # A record that did not reach the disk whole is an error.
     os_write = os.write

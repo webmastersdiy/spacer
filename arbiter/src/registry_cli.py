@@ -52,8 +52,9 @@ def cmd_add(args):
     else:
         addr = args.address.strip()
     try:
+        audit.check_clock()  # the entry expires by it
         rid, token = registry.add(addr, expires_in_days=args.expires_in_days)
-    except registry.RegistryError as e:
+    except (registry.RegistryError, ValueError, OSError) as e:
         sys.stderr.write(f"refused: {e}\n")
         return 1
     sys.stdout.write(f"id={rid} token={token}\n")

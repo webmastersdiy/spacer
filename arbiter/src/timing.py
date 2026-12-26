@@ -263,6 +263,12 @@ def postpone_action(handle):
     return ready_at
 
 
+def waiting_actions():
+    """How many actions have not come to an end."""
+    with state.connect() as conn:
+        return conn.execute("SELECT COUNT(*) FROM pending_actions").fetchone()[0]
+
+
 def start_action(handle, destination=None):
     """Write down that the payment for this action begins now, and that
     it uses this one-time destination (a registry token). Once this

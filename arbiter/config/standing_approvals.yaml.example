@@ -6,8 +6,9 @@
 # recipient address registry (§4.7) resolves the destination - or,
 # for the eCash ops, after the allowance gate (design doc 07 §8;
 # their destination is structurally the pinned mint, so no registry
-# step applies). First matching rule wins; no match = the gateway
-# HITL-parks the call and refuses uniformly.
+# step applies). The first rule for the op and the destination
+# decides, with its limit; without one the gateway HITL-parks the
+# call and refuses uniformly.
 #
 # The arbiter ships this file empty (literally `approvals: []`).
 # Every state-changing call HITLs until you write a rule. That is
@@ -41,9 +42,9 @@
 #                         future self - what you approved, when,
 #                         and why
 #
-# A rule with a typo approves nothing. If a line is out of place
-# (indentation, a key given twice), the whole file approves nothing.
-# The audit log says which rule and why.
+# With a typo anywhere, the whole file approves nothing: the rule
+# with the typo could be the one that holds the others back. bin/check
+# and the audit log say what is wrong.
 #
 # Discipline:
 #   - Keep the file short. Long config = small surface of real human
@@ -54,8 +55,9 @@
 #     allows; reserve `any` for cases where you've already accepted
 #     that any registered destination is fair game (e.g., tiny LN
 #     test payments).
-#   - First match wins. If you stack rules, put the narrower ones
-#     above the broader ones.
+#   - Put the narrower rules above the broader ones. A request above
+#     the limit of the first rule that fits is not passed on to the
+#     next one.
 #
 # Edit at the directly-attached arbiter console (the same KVM used
 # to add entries to the recipient address registry). Changes are
@@ -79,7 +81,7 @@ approvals: []
 #     rationale: Coffee shop, approved 2026-05-15 after 3 HITL reviews
 #
 # Mix a narrow Bitcoin rule with a broad LN test-payment allowance.
-# The narrow rule is listed first because first-match wins:
+# The narrow rule comes first, because the first one that fits decides:
 #
 # approvals:
 #   - op: manage_bitcoin

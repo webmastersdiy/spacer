@@ -167,7 +167,8 @@ def _run(*args):
             cmd,
             capture_output=True,
             stdin=subprocess.DEVNULL,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_timeout_s(),
             check=False,
             # Ctrl-C in the arbiter's terminal goes to the arbiter only.
@@ -239,20 +240,16 @@ def walletbalance():
     return _run_json("walletbalance")
 
 
-def channelbalance():
-    """Return lnd's Lightning channel balance dict: local_balance,
-    remote_balance, unsettled_local_balance, pending_open_balance,
-    and bucketed sub-totals. As with walletbalance, satoshi values
-    are decimal-string integers and are returned unchanged. The
-    gateway bands these on outbound; this function returns the raw
-    dict for arbiter-internal balance checks."""
-    return _run_json("channelbalance")
+def capacity_sats():
+    """The size of all our open channels together. It changes only when a
+    channel opens or closes. The sum of both sides' balances does not do
+    for that: sats in a payment that is on its way are in neither."""
+    return sum(int(c["capacity"]) for c in _run_json("listchannels")["channels"])
 
 
 def receivable_sats():
     """The most that our active channels could receive right now. The
-    peer must keep a reserve in each of them, about 1 %, which
-    channelbalance() counts as if we could get it."""
+    peer must keep a reserve in each of them, about 1 %."""
     channels = _run_json("listchannels", "--active_only")["channels"]
     return sum(
         max(0, int(c["remote_balance"]) - int(c["remote_constraints"]["chan_reserve_sat"]))
@@ -529,12 +526,10 @@ case "$1" in
   walletbalance)
     printf '{{"total_balance":"100000","confirmed_balance":"100000","unconfirmed_balance":"0"}}'
     ;;
-  channelbalance)
-    printf '{{"local_balance":{{"sat":"50000","msat":"50000000"}},"remote_balance":{{"sat":"30000","msat":"30000000"}}}}'
-    ;;
   listchannels)
-    printf '{{"channels":[{{"remote_balance":"30000","remote_constraints":{{"chan_reserve_sat":"1000"}}}},'
-    printf '{{"remote_balance":"200","remote_constraints":{{"chan_reserve_sat":"1000"}}}}]}}'
+    printf '{{"channels":[{{"capacity":"60000","remote_balance":"30000","remote_constraints":{{"chan_reserve_sat":"1000"}}}}'
+    [ "$2" = --active_only ] || printf ',{{"capacity":"20000"}}'
+    printf ',{{"capacity":"3000","remote_balance":"200","remote_constraints":{{"chan_reserve_sat":"1000"}}}}]}}'
     ;;
   sendcoins)
     case "$*" in
@@ -612,8 +607,7 @@ esac
         wbal = walletbalance()
         assert wbal["confirmed_balance"] == "100000", wbal
 
-        cbal = channelbalance()
-        assert cbal["local_balance"]["sat"] == "50000", cbal
+        assert capacity_sats() == 83000, "also of a channel whose peer is away"
         assert receivable_sats() == 29000, "without the reserves"
 
         # Ready only on the configured network, and for Lightning only
