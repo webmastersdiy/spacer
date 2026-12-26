@@ -361,9 +361,7 @@ esac
 
     os.environ["BITCOIN_CLI_BIN"] = str(fake_bitcoin)
     os.environ["BITCOIN_DATADIR"] = str(work)
-    os.environ["BITCOIN_CLI_TIMEOUT_S"] = "5"
     os.environ["LNCLI_BIN"] = str(fake_lncli)
-    os.environ["LNCLI_TIMEOUT_S"] = "5"
     os.environ.pop("BITCOIN_CLI_SCENARIO", None)
 
     audit.configure(work / "audit.log")

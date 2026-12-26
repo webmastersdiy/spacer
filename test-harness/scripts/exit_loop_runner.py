@@ -262,7 +262,6 @@ os.environ["LNCLI_BIN"] = str(_LNCLI_FAKE)
 os.environ["LNCLI_TLSCERT"] = str(_LNCLI_FAKE_DIR / "tls.cert")
 os.environ["LNCLI_MACAROON"] = str(_LNCLI_FAKE_DIR / "admin.macaroon")
 os.environ["LNCLI_RPCSERVER"] = "fake:10009"
-os.environ["LNCLI_TIMEOUT_S"] = "5.0"
 
 
 # === Fake bitcoin-cli for the onchain-mode query variants ===========
@@ -329,7 +328,6 @@ _BITCOIN_FAKE.chmod(
 )
 os.environ["BITCOIN_CLI_BIN"] = str(_BITCOIN_FAKE)
 os.environ["BITCOIN_DATADIR"] = str(_BITCOIN_FAKE_DIR)
-os.environ["BITCOIN_CLI_TIMEOUT_S"] = "5.0"
 
 
 # === Fake cashu for the local petcli eCash wallet variants ===========

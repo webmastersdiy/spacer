@@ -961,7 +961,6 @@ esac
         "CASHU_MINT_URL": "https://mint.example.test",
         "CASHU_DIR": str(work / "wallet"),
         "LNCLI_BIN": str(work / "lncli"),
-        "LNCLI_TIMEOUT_S": "5",
         "BITCOIN_CLI_BIN": str(work / "bitcoin-cli"),
         "BITCOIN_DATADIR": str(work),
     })
