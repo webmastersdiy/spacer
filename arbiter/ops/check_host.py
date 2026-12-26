@@ -13,6 +13,7 @@ starts with
 
 Exit status 1 if there is anything to repair. Stdlib only.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -185,12 +186,45 @@ def check_config():
         yield FIX, problem
 
 
+def check_history():
+    """What the audit log knows about money that somebody should look
+    for. Only the log is read: the database belongs to the arbiter."""
+    path = Path(os.environ.get("AUDIT_LOG_PATH", audit.DEFAULT_PATH))
+    if not path.exists():
+        return
+    unknown, ledger, stuck = [], None, None
+    with open(path, encoding="utf-8", errors="replace") as log:
+        for line in log:
+            try:
+                record = json.loads(line)
+                event, payload = record["event"], record["payload"]
+            except (ValueError, KeyError, TypeError):
+                continue  # half a line, from a power cut
+            if event in ("action_outcome_unknown", "action_interrupted"):
+                unknown.append((record["ts"], payload["op"], payload["handle"]))
+            elif event == "ecash_recovered":
+                unknown = [u for u in unknown if payload["wallet"] not in (u[2], "own")
+                           or (payload["wallet"] == "own" and u[1] != "defund_ecash")]
+            elif event in ("ecash_ledger_fund", "ecash_ledger_defund"):
+                ledger, stuck = payload["outstanding_after_sats"], None
+            elif event == "ecash_melt_failed":
+                stuck = f"{record['ts']}: {payload['reason']}"
+    for when, op, handle in unknown[-5:]:
+        yield LOOK, f'{when} {op} {handle} ended as "unknown": see ops/README.md'
+    if len(unknown) > 5:
+        yield LOOK, f"{len(unknown) - 5} more before these"
+    if ledger is not None:
+        yield OK, f"{ledger:,} sats went to the mint and have not come back; they count against the allowance"
+    if stuck:
+        yield LOOK, f"eCash waits in the arbiter's own wallet, last try {stuck}"
+
+
 def main():
     audit.record = _collect
     worst = OK
     for check in (
         check_settings, check_clock, check_power, check_files, check_disk, check_node,
-        check_mint, check_config,
+        check_mint, check_config, check_history,
     ):
         try:
             for level, text in check():

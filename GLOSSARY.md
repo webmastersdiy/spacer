@@ -416,8 +416,8 @@ The [Cashu](#chaumian-ecash-cashu) operation that redeems eCash
 proofs back to Lightning sats - the reverse of [Mint](#mint). The
 wallet presents its proofs to the mint; the mint burns them and pays
 out a [bolt11](#bolt11-encodes-destination) Lightning invoice. In
-spacer, melt is the execution leg of `defund_ecash` (eCash float ->
-the operator's own LND node). It is the **only** op whose bolt11
+spacer, melts bring home what `defund_ecash` has claimed, some time
+after the claim (doc 07 §3). A melt is the **only** op whose bolt11
 names our LND node to the mint (design doc 07 §5.1) - the metadata
 leak and the one targeted-censorship vector (the proofs themselves
 are unlinkable by blinding, so the mint cannot censor a holder
@@ -832,9 +832,9 @@ custody, so its storage hygiene matters.
 The hard cap on the AI's [eCash](#chaumian-ecash-cashu) float - the
 bound that replaces per-action control for AI-held bearer value.
 `ecash_allowance_sats` (arbiter config, console-edited like the
-registry and standing approvals) caps **outstanding float**:
-total funded minus total successfully defunded, maintained entirely
-from gateway-visible events. `fund_ecash` refuses past the cap
+registry and standing approvals) caps **outstanding float**: what
+has left our node for the mint, fees included, minus what the mint
+has paid back to it. `fund_ecash` refuses past the cap
 (audit `decision_refuse_allowance`, uniform refusal on the wire),
 and the check precedes [standing
 approvals](#standing-approvals): a [HITL](#human-in-the-loop-hitl-approval)

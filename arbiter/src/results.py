@@ -239,7 +239,8 @@ def poll(handle, now=None):
         if row is not None:
             last = row[0]
             since = cutoff - last
-            if since < floor_s:
+            # Below 0, the clock was set back since.
+            if 0 <= since < floor_s:
                 audit.record(
                     "result_poll_throttled",
                     {"handle": handle, "since_last_s": since},
@@ -436,6 +437,11 @@ if __name__ == "__main__":
         f"throttled poll must not advance the floor anchor: "
         f"anchor={anchor}, expected={t_anchor}"
     )
+
+    # --- After the clock was set back by an hour the floor of an old
+    # poll must not hold for an hour.
+    assert poll(H5, now=t_anchor - 3600.0)[0] == "result"
+    assert poll(H5, now=t_anchor - 3599.0)[0] == "not_yet"
 
     # --- Audit log differentiates every status path. We've exercised
     # bad_handle, throttled, unknown, ok, already_consumed, deposit,

@@ -5,9 +5,10 @@
 #
 #   refuse when  outstanding + requested > ecash_allowance_sats
 #
-# where outstanding = total funded - total successfully defunded
-# (the ecash_ledger, maintained from gateway-visible events). The
-# ordering is the point (design doc 07 §8): a standing approval - or
+# where outstanding = what left our node for the mint - what the mint
+# paid back to it (the ecash_ledger). Fees never come back, so raise
+# the cap now and then; bin/check shows both numbers. The ordering
+# is the point (design doc 07 §8): a standing approval - or
 # a tired HITL "approve" - cannot widen the blast radius; raising
 # the cap is an edit to this file at the directly-attached console,
 # never an approval click.

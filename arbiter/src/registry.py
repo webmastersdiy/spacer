@@ -468,7 +468,8 @@ _HEADER = """\
 # entries are NOT preserved across rewrites.
 #
 # Open it, change it, save it, close it. Saving a copy that was opened
-# before a payment makes the token of that payment usable again.
+# before a payment takes back what the arbiter wrote here since. (It
+# still pays no token twice: its database remembers them, too.)
 #
 # Schema (per-entry mapping):
 #   id:          int       monotonic local sequence (1, 2, 3, ...)
@@ -1026,14 +1027,19 @@ def consume(token, real, handle):
     return bool(free)
 
 
-def settle(token, consumed_by):
-    """Fill in how the payment of a consumed entry ended: its txid or
-    payment hash, or None if the node reported that nothing was paid -
-    then the token is free for another try."""
+def settle(token, handle, paid_by):
+    """Fill in how the payment for a request ended: its txid or payment
+    hash, or None if nothing was paid - then the token is free for
+    another try, provided that this request is the one that used it."""
     norm = normalize_token(token)
     with _writing():
-        _set(norm, used=consumed_by is not None, consumed_by=consumed_by)
-    audit.record("registry_settle", {"token": norm, "consumed_by": consumed_by})
+        if paid_by is None and not any(
+            e["token"] == norm and e["consumed_by"] == f"started: {handle}"
+            for e in _entries
+        ):
+            return
+        _set(norm, used=paid_by is not None, consumed_by=paid_by)
+    audit.record("registry_settle", {"token": norm, "consumed_by": paid_by})
 
 
 def _set(token, **changes):
@@ -1323,10 +1329,12 @@ if __name__ == "__main__":
     status, _, _ = lookup(token)
     assert status == "used", status
     # The node said that nothing was paid: free for another try.
-    settle(token, None)
+    settle(token, "h2", None)
+    assert lookup(token)[0] == "used", "only h1 may give it back"
+    settle(token, "h1", None)
     assert lookup(token)[0] == "ok"
     assert consume(token, addr, "h3") is True
-    settle(token, "txid_smoke")
+    settle(token, "h3", "txid_smoke")
     assert on_disk(token)["used"] is True
     assert on_disk(token)["consumed_by"] == "txid_smoke"
     assert consume(token, addr, "h4") is False

@@ -91,3 +91,7 @@ are staged out of the repo at `~/spacer/demo/captures/D3-onchain-lightning-ecash
 (`tui.txt` + `audit.jsonl` + `notes.md`). Every value is a real capture from the
 live captain-loop on Mutinynet signet; the fund, defund, and allowance-refusal
 events are verbatim from the live audit log.
+
+The capture is from July 2026. Since December 2026 a defund ends with the claim:
+the sats come back to the node later, `credited_sats` is gone, and fees stay
+counted as outstanding ([doc 07 §8](../design-docs/origin/07--2026-06-12-0916-ecash-extension.md)).

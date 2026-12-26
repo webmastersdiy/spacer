@@ -16,8 +16,7 @@ bitcoin/
 # LND datadir / credentials.
 lnd/
 
-# nutshell eCash wallet datadir (doc 07 §3: the arbiter's transient
-# eCash custody during fund/defund execution).
+# nutshell eCash wallets, one for every funding (doc 07 §3).
 ecash/
 
 # Catch-all for any other transient runtime that does not fit one of

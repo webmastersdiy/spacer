@@ -625,9 +625,9 @@ def _build_parser():
         help="return float value to the operator wallet (arbiter-mediated)",
         description=(
             "Submit a defund_ecash write: hand a serialized cashuB "
-            "token back across the custody boundary. The arbiter "
-            "swap-claims and melts it to its own Lightning node at "
-            "execution time. Subject to standing approvals / HITL "
+            "token back across the custody boundary. `defunded` means "
+            "that the arbiter has claimed it at the mint, `failed` that "
+            "it is still yours. Subject to standing approvals / HITL "
             "and the action+result delays; no allowance check "
             "(defund only shrinks the float). eCash extension: "
             "refused uniformly unless the arbiter runs "

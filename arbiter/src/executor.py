@@ -12,13 +12,14 @@ Flow of every state-changing call:
 
 How a payment is made. The gateway may refuse early, but its yes is
 minutes or hours old by the time an action is due. So right before any
-money moves, this module asks everything again: the mode, the standing
-approval, the allowance, the amount that the invoice really asks for,
-the fee, and the node itself (reachable, synced, on the configured
-network). Then:
+money moves, this module asks everything again: the mode, the ladder,
+the standing approval, the allowance, the amount that the invoice really
+asks for, the fee, and the node itself (reachable, synced, on the
+configured network). Then:
 
-  1. timing.start_action()  - on disk: this payment has begun
-  2. registry.consume()     - on disk: this destination is used up
+  1. timing.start_action()  - on disk: this payment has begun, and its
+                              one-time destination is used up
+  2. registry.consume()     - the same, where the operator sees it
   3. audit "action_started" - with what is needed to look the payment up
   4. the node pays
   5. timing.finish_action() - on disk: the outcome
@@ -26,22 +27,32 @@ network). Then:
 There are three ways to fail, and the operator can tell them apart:
 
 - NotSent: nothing was paid. Audited as action_not_sent, with the
-  reason. Before step 1 any error means this.
-- Any other error after step 1: nobody knows. A node can pay and its
+  reason. Before step 4 any error means this, from then on only a clear
+  no from the node. The destination and the allowance are free again.
+- Any other error in step 4: nobody knows. A node can pay and its
   answer can still get lost. Audited as action_outcome_unknown; the
   operator has to look at the node, where on-chain sends carry the
   handle as their label. The destination stays used and the allowance
   stays spent, so nothing here can pay a second time.
-- The arbiter itself stopped half-way (a power cut, a full disk). The
-  next pass finds an action that was started and never finished, audits
+- The arbiter itself stopped half-way (a power cut). The next pass finds
+  an action that was started and never finished, audits
   action_interrupted, and treats it like the case before.
 
 The petitioner is told "failed" in the first case and "unknown" in the
 other two, never why. "failed" for a payment that may have gone out
 would invite it to ask for the same payment again.
 
-An action whose node is not ready is not failed: it gets a fresh delay
-and is tried again, for up to an hour.
+Nothing that goes wrong after step 4 changes what the node has done. So
+a full disk or a typo in destinations.yaml does not turn a payment that
+was made into one that nobody knows about: its outcome stays in memory
+until it is on disk.
+
+An action whose node, or mint, is not ready is not failed: it gets a
+fresh delay and is tried again, for up to an hour.
+
+Returned eCash. A defund is over for the petitioner as soon as the mint
+has exchanged its token for coins of our own. How their value gets from
+the mint to our node is nobody's request: _empty_ecash_wallet() below.
 
 Threads. The gateway's request path does no work of this kind. Three
 daemon threads do, one each for actions, results and read snapshots
@@ -81,6 +92,7 @@ import threading
 import time
 
 import audit
+import denominations
 import registry
 import results
 import snapshots
@@ -130,6 +142,15 @@ def _parse_mint_quote(stdout):
     return m_inv.group(1), m_id.group(1)
 
 
+def _parse_balance(stdout):
+    """Return the sats that the wallet can spend, from the last line of
+    ecash.tidy()."""
+    found = re.findall(r"^Balance: (\d+) sat\b", stdout, re.MULTILINE)
+    if not found:
+        raise EcashParseError("could not parse the wallet's balance")
+    return int(found[-1])
+
+
 def _parse_token(stdout):
     """Return the serialized cashu token from `cashu send` output. The
     longest match wins, defensive against surrounding words."""
@@ -166,17 +187,13 @@ def max_lightning_fee_sats(amount_sats):
     return max(10, int(amount_sats * percent / 100))
 
 
-def _melt_fee_reserve(amount_sats):
-    """What a defund leaves in the wallet for the mint's Lightning fee.
-
-    The mint must make a payment to reach us and holds back a reserve
-    for its fee, commonly 1 or 2 %. We learn the exact figure too late:
-    by the time the mint says "balance too low", the petitioner's token
-    is already spent. So this is a generous guess; what the mint does
-    not use stays in the arbiter's eCash wallet. funded != received and
-    defunded != credited by exactly these fees (doc 07 §10.4)."""
+def _melt_fee_reserve(held_sats):
+    """What stays in the arbiter's eCash wallet when the rest goes to our
+    node. The mint must make a payment to reach us and holds back a
+    reserve for its fee, commonly 1 or 2 %. This is a generous guess;
+    what the mint does not use goes along the next time."""
     percent = float(os.environ.get("SPACER_MELT_RESERVE_PCT", 3))
-    return max(10, math.ceil(amount_sats * percent / 100))
+    return max(10, math.ceil(held_sats * percent / 100))
 
 
 def fee_settings():
@@ -217,6 +234,8 @@ def _ask_gates_again(op, params):
     used up the allowance."""
     if op in _EXTENSION_MODES and _mode() not in _EXTENSION_MODES[op]:
         raise NotSent("this extension is switched off")
+    if "amount_sats" in params and not denominations.is_allowed(params["amount_sats"]):
+        raise NotSent("the amount is not on the ladder any more")
     destination = params.get("recipient_token", "mint")
     if not standing_approvals.matches(op, destination, params.get("amount_sats")):
         raise NotSent("no standing approval covers this any more")
@@ -227,13 +246,22 @@ def _ask_gates_again(op, params):
 
 
 def _node_problem(op):
-    """Why our node cannot pay right now, or None if it can."""
+    """Why our node or the mint cannot do this right now, or None if
+    they can. A defund needs only the mint."""
     try:
-        if _on_lnd():
-            import lnd
-            return lnd.not_ready(channels=op != "manage_bitcoin")
-        import bitcoin
-        return bitcoin.not_ready()
+        problem = None
+        if op != "defund_ecash":
+            if _on_lnd():
+                import lnd
+                problem = lnd.not_ready(channels=op != "manage_bitcoin")
+            else:
+                import bitcoin
+                problem = bitcoin.not_ready()
+        if problem is None and op in ("fund_ecash", "defund_ecash"):
+            import ecash
+            if not ecash.mint_answers():
+                problem = "the mint does not answer"
+        return problem
     except Exception as e:
         return str(e)[:200]
 
@@ -252,16 +280,49 @@ def _check_invoice(lnd, bolt11, amount_sats):
     return asked["payment_hash"]
 
 
+# True from the moment on in which the running action may have paid.
+_paying = False
+
+
 def _start(handle, op, params, **look_up):
     """The last step before money moves (steps 1 to 3 in the module
     docstring). look_up is what the operator needs to find the payment
-    if this process never gets to report on it."""
-    timing.start_action(handle)
-    if "recipient_address" in params and not registry.consume(
-        params["recipient_token"], params["recipient_address"], handle
+    if this process never gets to report on it. Whatever goes wrong in
+    here, nothing is paid."""
+    global _paying
+    destination = params.get("recipient_token")
+    if not timing.start_action(handle, destination):
+        raise NotSent("its one-time destination was used before")
+    if destination is not None and not registry.consume(
+        destination, params["recipient_address"], handle
     ):
         raise NotSent("its one-time destination is used, changed or gone")
+    if op == "fund_ecash":
+        import ecash
+        ecash.record_funded(handle, params["amount_sats"])
+    if "amount_sats" in params:
+        look_up["amount_sats"] = params["amount_sats"]
     audit.record("action_started", {"handle": handle, "op": op, **look_up})
+    _paying = True
+
+
+def _give_back(handle, op, destination):
+    """Nothing was paid: undo what _start() did, as far as it got.
+    (timing.finish_action() does the rest.)"""
+    if destination is not None:
+        registry.settle(destination, handle, None)
+    if op == "fund_ecash":
+        import ecash
+        ecash.record_not_funded(handle)
+
+
+def _afterwards(write, *args):
+    """Write something down about a payment that is over. That can fail,
+    but it cannot change what happened. So complain, and go on."""
+    try:
+        write(*args)
+    except Exception as e:
+        audit.complain(f"{type(e).__name__}: {e} (could not write down {args})")
 
 
 # === op handlers ====================================================
@@ -273,7 +334,10 @@ def _start(handle, op, params, **look_up):
 
 def _pay_invoice(lnd, bolt11, amount_sats):
     """Pay a checked invoice. Returns the routing fee in msat."""
-    pay = lnd.payinvoice(bolt11, max_lightning_fee_sats(amount_sats))
+    try:
+        pay = lnd.payinvoice(bolt11, max_lightning_fee_sats(amount_sats))
+    except lnd.Refused as e:
+        raise NotSent(str(e))
     if pay.get("status") == "FAILED":
         raise NotSent(f"LND gave up: {pay.get('failure_reason')}")
     if pay.get("status") != "SUCCEEDED":
@@ -300,14 +364,22 @@ def _execute_manage_bitcoin(handle, params):
             f"the network fee is {fee_sats} sats now, above the limit of "
             f"{max_onchain_fee_sats()} (SPACER_MAX_FEE_SATS)"
         )
-    _start(handle, "manage_bitcoin", params, fee_sats=fee_sats)
-    txid = send(address, amount_sats, rate, handle)
-    registry.settle(params["recipient_token"], txid)
-    audit.record(
-        "manage_bitcoin_executed",
-        {"handle": handle, "amount_sats": amount_sats, "fee_sats": fee_sats, "txid": txid},
+    _start(handle, "manage_bitcoin", params, expected_fee_sats=fee_sats)
+    try:
+        txid = send(address, amount_sats, rate, handle)
+    except node.Refused as e:
+        raise NotSent(str(e))
+    _afterwards(
+        audit.record, "manage_bitcoin_executed",
+        {"handle": handle, "amount_sats": amount_sats, "txid": txid},
     )
+    _afterwards(registry.settle, params["recipient_token"], handle, txid)
+    _afterwards(_record_real_fee, node, handle, txid)
     return {"status": "sent", "amount_sats": amount_sats}
+
+
+def _record_real_fee(node, handle, txid):
+    audit.record("onchain_fee_paid", {"handle": handle, "fee_sats": node.paidfee(txid)})
 
 
 def _execute_manage_lightning(handle, params):
@@ -317,16 +389,12 @@ def _execute_manage_lightning(handle, params):
     bolt11, amount_sats = params["recipient_address"], params["amount_sats"]
     payment_hash = _check_invoice(lnd, bolt11, amount_sats)
     _start(handle, "manage_lightning", params, payment_hash=payment_hash)
-    try:
-        fee_msat = _pay_invoice(lnd, bolt11, amount_sats)
-    except NotSent:
-        registry.settle(params["recipient_token"], None)
-        raise
-    registry.settle(params["recipient_token"], payment_hash)
-    audit.record(
-        "manage_lightning_executed",
+    fee_msat = _pay_invoice(lnd, bolt11, amount_sats)
+    _afterwards(
+        audit.record, "manage_lightning_executed",
         {"handle": handle, "amount_sats": amount_sats, "ln_routing_fee_msat": fee_msat},
     )
+    _afterwards(registry.settle, params["recipient_token"], handle, payment_hash)
     return {"status": "sent", "amount_sats": amount_sats}
 
 
@@ -353,108 +421,50 @@ def _execute_fund_ecash(handle, params):
     our LND, issue the proofs, serialize a DLEQ handoff token for the
     AI, with a gap between the mint-facing steps.
 
-    If the mint is paid but never issues the proofs, the audit log has
-    the quote id, and `cashu invoice <amount> --id <quote id>` on the
-    arbiter's wallet still claims them."""
+    All of it happens in a wallet of its own (ecash.py says why). If the
+    mint is paid and this never gets as far as the token, that wallet
+    still gets the coins: ops/recover_ecash.py."""
     import ecash
     import lnd
 
     amount_sats = params["amount_sats"]
-    bolt11, quote_id = _parse_mint_quote(ecash.mint_quote(amount_sats))
+    bolt11, quote_id = _parse_mint_quote(ecash.mint_quote(handle, amount_sats))
     payment_hash = _check_invoice(lnd, bolt11, amount_sats)
     _mint_gap()
 
     _start(handle, "fund_ecash", params, mint_quote=quote_id, payment_hash=payment_hash)
-    ecash.record_funded(handle, amount_sats)
-    try:
-        fee_msat = _pay_invoice(lnd, bolt11, amount_sats)
-    except NotSent:
-        ecash.record_defunded(handle, amount_sats)
-        raise
+    fee_msat = _pay_invoice(lnd, bolt11, amount_sats)
+    if fee_msat:  # it left our node, too (doc 07 §8)
+        _afterwards(ecash.record_funded, handle, math.ceil(fee_msat / 1000))
     _mint_gap()
 
-    _keep_trying(lambda: ecash.mint(amount_sats, quote_id))
-    token = _keep_trying(lambda: _parse_token(ecash.send(amount_sats)))
-    # Fee accounting (doc 07 §10.4: funded != received). The LN routing
-    # fee is operator cost, audit-logged, not deducted from the float.
-    audit.record(
-        "ecash_fund_executed",
+    _keep_trying(lambda: ecash.mint(handle, amount_sats, quote_id))
+    token = _keep_trying(lambda: _parse_token(ecash.send(handle, amount_sats)))
+    _afterwards(
+        audit.record, "ecash_fund_executed",
         {"handle": handle, "amount_sats": amount_sats, "ln_routing_fee_msat": fee_msat},
     )
     return {"status": "funded", "amount_sats": amount_sats, "token": token}
 
 
 def _execute_defund_ecash(handle, params):
-    """defund_ecash (doc 07 §3): swap-claim the petitioner's token at
-    the pinned mint, then melt the proofs to a fresh invoice from our
-    own LND so the value returns to the operator's wallet.
-
-    The swap-claim is the step that cannot be taken back: from then on
-    the petitioner's token is spent. So what can stop the melt is
-    checked before it: the mint pin (doc 07 §2, offline via `cashu
-    decode`), the size, and whether our channels can receive that much.
-    If the melt fails anyway, the value is in the arbiter's own eCash
-    wallet, and the ledger does not count it as returned.
-
-    Whether the sats came back is a question for our own node only. A
-    mint that merely says so would shrink the outstanding float, and the
-    petitioner could be funded again and again under one allowance."""
+    """defund_ecash (doc 07 §3): exchange the petitioner's token at the
+    pinned mint for coins of our own. Then it is spent, and the request
+    is over. A token from another mint is refused offline."""
     import ecash
-    import lnd
-
     token = params["token"]
     claimed_sats = _decode_and_pin(ecash, token)
-    invoice_sats = claimed_sats - _melt_fee_reserve(claimed_sats)
-    if invoice_sats <= 0:
-        raise NotSent(f"{claimed_sats} sats do not even cover the mint's fee")
-    inbound_sats = int(lnd.channelbalance()["remote_balance"]["sat"])
-    if inbound_sats < invoice_sats:
-        raise NotSent(
-            f"our channels can receive {inbound_sats} sats, not {invoice_sats}"
-        )
-
+    if claimed_sats <= _melt_fee_reserve(claimed_sats):
+        raise NotSent(f"{claimed_sats} sats are not worth the mint's fees")
     _start(handle, "defund_ecash", params, claimed_sats=claimed_sats)
-    ecash.receive(token)
-    payment_hashes = []
-    wallet_says = ""
-
-    def arrived_sats():
-        ours = [lnd.lookupinvoice(h) for h in payment_hashes]
-        return sum(int(i["amt_paid_sat"]) for i in ours if i.get("state") == "SETTLED")
-
-    def melt():
-        """One try to be paid by the mint; returns the sats that arrived.
-
-        At a mint that charges for every coin, the wallet at times plans
-        a few sats too little, and the mint refuses. It would refuse the
-        same amount again, so each try asks for one sat less. A try too
-        many does no harm: it moves our own eCash to our own node. But a
-        mint that claims to have paid gets no second chance."""
-        nonlocal wallet_says
-        if not arrived_sats() and "Invoice p" not in wallet_says:  # paid, pending
-            _mint_gap()
-            bolt11, payment_hash = lnd.addinvoice(max(1, invoice_sats - len(payment_hashes)))
-            payment_hashes.append(payment_hash)
-            try:
-                wallet_says = ecash.pay(bolt11)
-            except ecash.EcashError as e:
-                wallet_says = str(e)
-        if not arrived_sats():
-            raise lnd.LndError(f"the melt has not paid us: {wallet_says.strip()[-100:]}")
-        return arrived_sats()
-
-    credited_sats = _keep_trying(melt)  # a payment can also still be on its way
-
-    # Ledger: the gross claimed value left the float (doc 07 §8).
-    ecash.record_defunded(handle, claimed_sats)
-    audit.record(
-        "ecash_defund_executed",
-        {
-            "handle": handle,
-            "claimed_sats": claimed_sats,
-            "credited_sats": credited_sats,
-            "payment_hashes": payment_hashes,
-        },
+    try:
+        ecash.receive(token)
+    except ecash.Refused as e:
+        raise NotSent(str(e))
+    _look_later()
+    _afterwards(
+        audit.record, "ecash_defund_executed",
+        {"handle": handle, "claimed_sats": claimed_sats},
     )
     return {"status": "defunded", "amount_sats": claimed_sats}
 
@@ -520,10 +530,116 @@ _HANDLERS = {
 }
 
 
+# === the arbiter's own eCash wallet =================================
+
+# When to look into it next (time.monotonic()), or None: not before the
+# next token was claimed. _looks counts the looks that did not help.
+_look_at = None
+_looks = 0
+
+
+def _look_later(looks=0):
+    """Look into the arbiter's eCash wallet after a pause. It is short at
+    first and doubles with every look that did not help, without end: a
+    mint can be down for days."""
+    global _look_at, _looks
+    _looks = looks
+    _look_at = time.monotonic() + timing.mint_gap_s() * 2 ** looks
+
+
+def _empty_ecash_wallet():
+    """One look into the arbiter's eCash wallet: let the mint pay to our
+    own node what the petitioner has returned, as far as our channels
+    have room for it.
+
+    No request waits for this. If a defund did, its outcome would tell
+    the petitioner how much our channels can receive, and it could ask
+    that with worthless tokens as often as it likes.
+
+    Each look makes one payment at most, and asks for a little less
+    after one that did not work. At a mint that charges for every coin,
+    the wallet at times plans a sat or two too little, and the mint would
+    refuse the same amount again; a large payment may find no route.
+    A payment too many does no harm: it moves our own coins to our own
+    node, and coins that the mint is still busy with it does not take."""
+    global _look_at
+    import ecash
+    import lnd
+
+    looks = _looks
+    _look_later(looks + 1)
+    try:
+        problem = lnd.not_ready(channels=True)
+        if problem:
+            raise lnd.LndError(problem)
+        _count_arrivals(ecash, lnd)
+        held_sats = _parse_balance(ecash.tidy())
+        spare_sats = held_sats - _melt_fee_reserve(held_sats)
+        if spare_sats <= 0:
+            _look_at = None
+            return
+        most = min(spare_sats, lnd.receivable_sats())
+        sats = most - (0, 1, 2, most // 2, most * 3 // 4)[looks % 5]
+        if sats <= 0:
+            raise lnd.LndError("our channels have no room for it")
+        _mint_gap()
+        bolt11, payment_hash = lnd.addinvoice(sats)
+        ecash.expect(payment_hash)
+        audit.record(
+            "ecash_melt_started",
+            {"held_sats": held_sats, "amount_sats": sats, "payment_hash": payment_hash},
+        )
+        try:
+            wallet_says = ecash.pay(bolt11)
+        except ecash.EcashError as e:
+            wallet_says = str(e)
+        _count_arrivals(ecash, lnd)
+        if payment_hash in ecash.expected():
+            raise lnd.LndError(f"the mint has not paid us: {wallet_says.strip()[-100:]}")
+        if sats < spare_sats - 2:
+            _look_later()  # for the rest
+        else:
+            _look_at = None
+    except Exception as e:
+        audit.record(
+            "ecash_melt_failed", {"reason": f"{type(e).__name__}: {e}"[:300]}
+        )
+
+
+def _count_arrivals(ecash, lnd):
+    """Count what the mint has paid to our node. A payment can arrive long
+    after the wallet stopped waiting for it.
+
+    Only our own node can say that sats came back. A mint that merely
+    says so would shrink the outstanding float, and the petitioner could
+    be funded again and again under one allowance."""
+    for payment_hash in ecash.expected():
+        try:
+            invoice = lnd.lookupinvoice(payment_hash)
+        except lnd.LndError:
+            continue  # the next look asks again
+        if invoice.get("state") == "SETTLED":
+            ecash.record_arrived(payment_hash, int(invoice["amt_paid_sat"]))
+        elif invoice.get("state") == "CANCELED":  # it has expired
+            ecash.forget(payment_hash)
+
+
 # === drainers =======================================================
 
 _FAILED = {"status": "failed"}  # nothing was paid
 _UNKNOWN = {"status": "unknown"}  # something may have been paid
+
+# handle -> outcome, for those that are not on disk yet.
+_outcomes = {}
+
+
+def _finish(handle, outcome):
+    """Queue an outcome for its delivery. If that fails, the next pass
+    finds it in _outcomes and tries again."""
+    _outcomes[handle] = outcome
+    timing.finish_action(handle, outcome, nothing_paid=outcome == _FAILED)
+    del _outcomes[handle]
+
 
 # How long an action waits for a node that is not ready, counted from
 # its first try after the arbiter started. After a power cut a node on a
@@ -538,26 +654,32 @@ def execute_due_actions(now=None):
     the other. Returns how many came to an end. now is for the exit
     loop's forced-drain; production passes None."""
     # Only one action runs at a time, and never two passes at once. So an
-    # action that is marked as started at this point was cut off.
+    # action that is marked as started at this point was cut off, unless
+    # its outcome is known and just could not be stored.
     for handle, op in timing.started_actions():
-        audit.record("action_interrupted", {"handle": handle, "op": op})
-        timing.finish_action(handle, _UNKNOWN)
+        if handle not in _outcomes:
+            audit.record("action_interrupted", {"handle": handle, "op": op})
+        _finish(handle, _outcomes.get(handle, _UNKNOWN))
 
     finished = 0
     for handle, op, params in timing.due_actions(now=now):
         if _stop.is_set():
             break  # an orderly stop: the rest waits for the next start
-        result = _run_action(handle, op, params)
-        if result is not None:
-            timing.finish_action(handle, result)
+        outcome = _run_action(handle, op, params)
+        if outcome is not None:
+            _finish(handle, outcome)
             _waiting_since.pop(handle, None)
             finished += 1
+    if _look_at is not None and time.monotonic() >= _look_at and not _stop.is_set():
+        _empty_ecash_wallet()
     return finished
 
 
 def _run_action(handle, op, params):
     """Run one action. Returns the petitioner-facing outcome, or None if
     the action was postponed."""
+    global _paying
+    _paying = False
     try:
         if op not in _HANDLERS:
             raise NotSent("unknown op")
@@ -571,17 +693,16 @@ def _run_action(handle, op, params):
         timing.postpone_action(handle)
         audit.record("action_postponed", {"handle": handle, "op": op, "reason": problem})
         return None
-    except NotSent as e:
-        event, outcome = "action_not_sent", _FAILED
-        reason = str(e)
     except Exception as e:
-        if any(h == handle for h, _ in timing.started_actions()):
-            event, outcome = "action_outcome_unknown", _UNKNOWN
-        else:
-            event, outcome = "action_not_sent", _FAILED
-        reason = f"{type(e).__name__}: {e}"
-    audit.record(event, {"handle": handle, "op": op, "reason": reason[:300]})
-    return outcome
+        nothing_paid = isinstance(e, NotSent) or not _paying
+        reason = str(e) if isinstance(e, NotSent) else f"{type(e).__name__}: {e}"
+    if nothing_paid:
+        _afterwards(_give_back, handle, op, params.get("recipient_token"))
+    _afterwards(
+        audit.record, "action_not_sent" if nothing_paid else "action_outcome_unknown",
+        {"handle": handle, "op": op, "reason": reason[:300]},
+    )
+    return _FAILED if nothing_paid else _UNKNOWN
 
 
 def spread_overdue_actions():
@@ -686,6 +807,10 @@ def start_background_drainer():
     if _threads:
         return
     spread_overdue_actions()
+    if _mode() == "ecash":
+        # The last run may have left something in the wallet. Not at
+        # once: the mint would see every start.
+        _look_later(5)
     _stop.clear()
     for job in (execute_due_actions, deliver_due_results, refresh_read_snapshots):
         t = threading.Thread(target=_every_tick, args=(job,), daemon=True, name=job.__name__)
@@ -718,25 +843,41 @@ if __name__ == "__main__":
 
     work = Path(tempfile.mkdtemp(prefix="arbiter-executor-smoke-"))
     fakes = {
-        # cashu: outputs mirror the formats of the tested version.
-        # `decode` shows the pinned mint, unless the token contains
-        # "foreign", and sats, unless it contains "dollars".
+        # cashu: outputs mirror the formats of the tested version. Every
+        # token is worth 5000 sats, and "held" is what the arbiter's own
+        # wallet holds. `decode` shows the pinned mint, unless the token
+        # contains "foreign", and sats, unless it contains "dollars". The
+        # mint refuses to pay the first amount that is asked for.
         "cashu": """#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in --*) shift;; *) break;; esac; done
 cmd="$1"; shift
+echo "$(basename "$CASHU_DIR") $cmd $*" >> "$FAKES/wallets"
+held=$(cat "$FAKES/held")
 case "$cmd" in
+  info) [ -e "$FAKES/mint_down" ] || echo "        - Supported NUTS: NUT-4";;
   invoice)
     case "$*" in
-      *--id*) [ -e "$FAKES/mint_down" ] && { echo "Mint Error" >&2; exit 1; }
+      *--id*) [ -e "$FAKES/no_coins" ] && { echo "Mint Error" >&2; exit 1; }
               printf 'Balance: %s sat\\nTokens minted.\\n' "$1";;
       *) printf 'Balance: 0 sat\\nRequesting invoice for %s sat:\\n\\nInvoice: lntbs%sn1pexamplefundinvoice\\n\\nYou can use this command to check the invoice: cashu invoice %s --id QUOTEID123\\n' "$1" "$1" "$1";;
     esac;;
   send) printf 'cashuBfakedleqhandofftokenvectorAAABBBCCCDDD\\n';;
-  receive) echo receive >> "$FAKES/moved"; printf 'Received tokens.\\nBalance: 5000 sat\\n';;
-  pay) sats=$(echo "$1" | sed 's/lntbs\\([0-9]*\\)n1.*/\\1/')
-       [ "$sats" = 4850 ] && { echo "Error paying invoice: not enough inputs provided for melt."; exit; }
-       [ -e "$FAKES/mint_lies" ] || touch "$FAKES/paid$sats"
-       echo pay >> "$FAKES/melts"
+  burn) printf 'Balance: %s sat\\n' "$held";;
+  receive)
+    if [ "$1" != --all ]; then
+      echo receive >> "$FAKES/moved"
+      case "$1" in
+        *spent*) echo "Mint Error: proofs already spent (Code: 11001)" >&2; exit 1;;
+        *silence*) echo "timeout" >&2; exit 1;;
+      esac
+      held=$((held + 5000)); echo $held > "$FAKES/held"
+    fi
+    printf 'Received tokens.\\nBalance: %s sat\\n' "$held";;
+  pay) invoice=${1#lntbs}; sats=${invoice%%n1*}
+       echo "$sats" >> "$FAKES/melts"
+       [ "$(wc -l < "$FAKES/melts")" -eq 1 ] && { echo "Error paying invoice: not enough inputs provided for melt."; exit; }
+       echo $((held - sats)) > "$FAKES/held"
+       [ -e "$FAKES/mint_lies" ] || touch "$FAKES/paid-${invoice#*n1p}"
        [ -e "$FAKES/no_answer" ] && { echo "timeout" >&2; exit 1; }
        printf 'Paying Lightning invoice ... Invoice paid. (Preimage: deadbeef01).\\n';;
   decode)
@@ -750,23 +891,29 @@ while [ $# -gt 0 ]; do case "$1" in --*) shift;; *) break;; esac; done
 [ -e "$FAKES/node_down" ] && { echo "connection refused" >&2; exit 1; }
 case "$1" in
   getinfo) printf '{"synced_to_chain":true,"num_active_channels":1,"chains":[{"chain":"bitcoin","network":"signet"}]}';;
-  channelbalance) printf '{"local_balance":{"sat":"50000"},"remote_balance":{"sat":"%s"}}' "$(cat "$FAKES/inbound")";;
+  listchannels) printf '{"channels":[{"remote_balance":"%s","remote_constraints":{"chan_reserve_sat":"1000"}}]}' "$(cat "$FAKES/inbound")";;
   decodepayreq) sats=$(echo "$2" | sed 's/.*lntbs\\([0-9]*\\)n1.*/\\1/')
     case "$2" in *stale*) born=1;; *) born=4000000000;; esac
     printf '{"num_msat":"%s000","timestamp":"%s","expiry":"60","payment_hash":"feed"}' "$sats" "$born";;
   payinvoice) echo "$*" >> "$FAKES/moved"
     case "$*" in
       *noroute*) printf '{"status":"FAILED","failure_reason":"FAILURE_REASON_NO_ROUTE"}'; exit 1;;
+      *ourown*) echo "self-payments not allowed" >&2; exit 1;;
       *hangup*) echo "Unavailable" >&2; exit 1;;
     esac
     printf '{"status":"SUCCEEDED","payment_preimage":"ab","fee_msat":"1100"}';;
-  addinvoice) sats=${2#--amt=}
-    printf '{"r_hash":"%s","payment_request":"lntbs%sn1pexampledefundinvoice","add_index":"9"}' "$sats" "$sats";;
-  lookupinvoice) [ -e "$FAKES/paid$2" ] && state=SETTLED || state=OPEN
-    printf '{"state":"%s","amt_paid_sat":"%s"}' "$state" "$2";;
+  addinvoice) n=$(ls "$FAKES" | grep -c '^invoice-'); touch "$FAKES/invoice-$n"
+    printf '{"r_hash":"hash%s","payment_request":"lntbs%sn1p%s"}' "$n" "${2#--amt=}" "$n"; echo "${2#--amt=}" > "$FAKES/invoice-$n";;
+  lookupinvoice) n=${2#hash}; state=OPEN
+    [ -e "$FAKES/expired" ] && state=CANCELED
+    [ -e "$FAKES/paid-$n" ] && state=SETTLED
+    printf '{"state":"%s","amt_paid_sat":"%s"}' "$state" "$(cat "$FAKES/invoice-$n")";;
   estimatefee) printf '{"fee_sat":"%s","sat_per_vbyte":"2"}' "$(cat "$FAKES/fee")";;
   sendcoins) echo "$*" >> "$FAKES/moved"
+    case "$*" in *poor*) echo "insufficient funds available to construct transaction" >&2; exit 1;; esac
+    case "$*" in *typo*) echo "{" >> "$FAKES/destinations.yaml";; esac
     printf '{"txid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}';;
+  listchaintxns) printf '{"transactions":[{"tx_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","total_fees":"430"}]}';;
 esac
 """,
         "bitcoin-cli": """#!/bin/sh
@@ -776,7 +923,9 @@ case "$*" in
   getbalance*) printf '0.00050000';;
   estimatesmartfee*) printf '{"feerate":0.00002000,"blocks":6}';;
   walletcreatefundedpsbt*) printf '{"psbt":"x","fee":0.00000300,"changepos":0}';;
+  gettransaction*) printf '{"fee":-0.00000291}';;
   *sendtoaddress*) echo "$*" >> "$FAKES/moved"
+    case "$*" in *locked*) echo "error code: -13" >&2; exit 13;; esac
     printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';;
 esac
 """,
@@ -786,11 +935,13 @@ esac
         (work / name).chmod(0o755)
     (work / "fee").write_text("282")
     (work / "inbound").write_text("30000")
+    (work / "held").write_text("0")
     os.environ.update({
         "FAKES": str(work),
         "SPACER_TIMING_MODE": "test",
         "SPACER_SCALE_MODE": "test",
         "SPACER_MODE": "ecash",
+        "SPACER_DENOMINATIONS": "500,1000,2000,5000,7000",
         "SPACER_STANDING_APPROVALS_PATH": str(work / "approvals.yaml"),
         "SPACER_ECASH_ALLOWANCE_PATH": str(work / "allowance.yaml"),
         "CASHU_BIN": str(work / "cashu"),
@@ -819,14 +970,14 @@ esac
             [{"op": op, "destination": "any", "max_amount_sats": "any"} for op in ops]
         ))
 
-    def submit(op, params, real=None):
+    def submit(op, params, real=None, token=None):
         """What the gateway does once its gates have passed. Returns the
         handle, and the one-time token if there is a destination."""
         global count
         count += 1
-        handle, token = f"handle_{count}", None
+        handle = f"handle_{count}"
         if real is not None:
-            _, token = registry.add(real)
+            token = token or registry.add(real)[1]
             params = {**params, "recipient_address": real, "recipient_token": token}
         timing.enqueue_action(handle, op, params)
         return handle, token
@@ -837,41 +988,52 @@ esac
         deliver_due_results(now=far)
         return results.poll(handle)[1]
 
-    def run(op, params, real=None):
-        handle, token = submit(op, params, real)
+    def run(op, params, real=None, token=None):
+        handle, token = submit(op, params, real, token)
         return outcome(handle), token
 
-    def moved():
-        """How many times money moved so far."""
-        log = work / "moved"
-        return len(log.read_text().splitlines()) if log.exists() else 0
+    def lines(name):
+        """What a fake has written down."""
+        return (work / name).read_text().splitlines() if (work / name).exists() else []
 
     def last(event):
         """The payload of the latest audit record of this name."""
-        found = [
-            r["payload"] for r in map(json.loads, (work / "audit.log").read_text().splitlines())
-            if r["event"] == event
-        ]
+        found = [r["payload"] for r in map(json.loads, lines("audit.log")) if r["event"] == event]
         return found[-1] if found else None
 
-    def fails(op, params, real=None, reason="", moves=0):
+    def fails(op, params, real=None, token=None, reason="", moves=0):
         """It must end in "failed", for this reason, after this many
         attempts to pay. Returns the one-time token."""
-        before = moved()
-        payload, token = run(op, params, real)
+        before = len(lines("moved"))
+        payload, token = run(op, params, real, token)
         assert payload == {"status": "failed"}, payload
-        assert moved() == before + moves, (op, reason)
+        assert len(lines("moved")) == before + moves, (op, reason)
         assert reason in last("action_not_sent")["reason"], last("action_not_sent")
         return token
 
     def unknown(op, params, real=None, reason=""):
         """The same for one attempt to pay whose outcome nobody knows."""
-        before = moved()
+        before = len(lines("moved"))
         payload, token = run(op, params, real)
         assert payload == {"status": "unknown"}, payload
-        assert moved() == before + 1, (op, reason)
+        assert len(lines("moved")) == before + 1, (op, reason)
         assert reason in last("action_outcome_unknown")["reason"], last("action_outcome_unknown")
         return token
+
+    really_look_later = _look_later
+
+    def _look_later(looks=0):
+        """The same, but not before this test says so."""
+        global _look_at
+        really_look_later(looks)
+        _look_at += 3600.0
+
+    def look():
+        """Let the arbiter look into its eCash wallet now."""
+        global _look_at
+        assert _look_at is not None, "it does not want to look again"
+        _look_at = 0.0
+        execute_due_actions(now=0)
 
     try:
         # --- parsers ------------------------------------------------
@@ -879,6 +1041,7 @@ esac
             "Balance: 0 sat\nInvoice: lntbs50n1pabc\n...: cashu invoice 5 --id ABC_123\n"
         ) == ("lntbs50n1pabc", "ABC_123")
         assert _parse_token("Token:\ncashuBdeadbeefdeadbeefdeadbeef0123\n").startswith("cashuB")
+        assert _parse_balance("Balance: 1 sat\nReceived 4 sat\nBalance: 4997 sat\n") == 4997
         assert (_melt_fee_reserve(5000), _melt_fee_reserve(10)) == (150, 10)
         assert (max_lightning_fee_sats(500), max_lightning_fee_sats(5000)) == (10, 50)
         # Both decode shapes: V4 (compact m/t/p/a) and V3.
@@ -891,89 +1054,168 @@ esac
 
         # --- on-chain, from bitcoind and from LND -------------------
         approve("manage_bitcoin", "manage_lightning", "fund_ecash", "defund_ecash")
-        for mode, txid in (("onchain", "b" * 64), ("lightning", "a" * 64)):
+        for mode, txid, fee in (("onchain", "b" * 64, 291), ("lightning", "a" * 64, 430)):
             os.environ["SPACER_MODE"] = mode
             payload, token = run("manage_bitcoin", {"amount_sats": 2000}, "tb1qexample")
             assert payload == {"status": "sent", "amount_sats": 2000}, payload
             assert registry.lookup(token)[0] == "used"
             assert last("registry_settle")["consumed_by"] == txid
-        assert "fee_rate=2.000 comment=handle_1" in (work / "moved").read_text()
-        assert "--sat_per_vbyte=2 --label=handle_2" in (work / "moved").read_text()
+            assert last("onchain_fee_paid")["fee_sats"] == fee
+        assert "fee_rate=2.000 comment=handle_1" in "".join(lines("moved"))
+        assert "--sat_per_vbyte=3 --label=handle_2" in "".join(lines("moved"))
 
         # --- Lightning ----------------------------------------------
         payload, token = run("manage_lightning", {"amount_sats": 1000}, "lntbs1000n1pinvoice")
         assert payload == {"status": "sent", "amount_sats": 1000}, payload
         assert last("registry_settle")["consumed_by"] == "feed"
-        assert "--fee_limit=10 " in (work / "moved").read_text()
+        assert "--fee_limit=10 " in "".join(lines("moved"))
 
         # --- eCash: there and back ----------------------------------
         os.environ["SPACER_MODE"] = "ecash"
-        (work / "allowance.yaml").write_text("ecash_allowance_sats: 6000\n")
+        (work / "allowance.yaml").write_text("ecash_allowance_sats: 7000\n")
         payload, _ = run("fund_ecash", {"amount_sats": 5000})
         assert payload["token"].startswith("cashuB") and payload["status"] == "funded", payload
-        assert ecash.outstanding_sats() == 5000
         assert last("action_started")["mint_quote"] == "QUOTEID123"
+        assert ecash.outstanding_sats() == 5002, "the routing fee left our node, too"
+        assert {line.split()[0] for line in lines("wallets")} == {"own", f"fund-handle_{count}"}
+        # The petitioner's part ends with the claim. The sats come back
+        # later, here at the second try.
         payload, _ = run("defund_ecash", {"token": "cashuBgoodtoken"})
         assert payload == {"status": "defunded", "amount_sats": 5000}, payload
-        assert ecash.outstanding_sats() == 0
-        done = last("ecash_defund_executed")
-        assert done["credited_sats"] == 4849 and done["payment_hashes"] == ["4850", "4849"], done
+        assert ecash.outstanding_sats() == 5002 and not lines("melts")
+        look()
+        assert "not enough inputs" in last("ecash_melt_failed")["reason"]
+        assert ecash.outstanding_sats() == 5002
+        look()
+        assert lines("melts") == ["4850", "4849"] and _look_at is None
+        assert ecash.outstanding_sats() == 153, "fees, and what is still in the wallet"
+        assert ecash.expected() == ["hash0"], "it can still be paid"
+        (work / "expired").touch()
+        _look_later()
+        look()
+        (work / "expired").unlink()
+        assert ecash.expected() == [] and lines("melts")[-1] == "141" and _look_at is None
 
         # --- nothing may move: the answer changed since the gateway --
         run_twice, token = submit("manage_bitcoin", {"amount_sats": 500}, "tb1qonce")
         timing.enqueue_action("handle_again", "manage_bitcoin", timing.pending_action(run_twice)[2])
-        before = moved()
+        before = len(lines("moved"))
         outcomes = {outcome(run_twice)["status"], results.poll("handle_again")[1]["status"]}
         assert outcomes == {"sent", "failed"}, outcomes  # their delays decide which is first
-        assert moved() == before + 1 and "used" in last("action_not_sent")["reason"]
+        assert len(lines("moved")) == before + 1 and "used" in last("action_not_sent")["reason"]
+
+        # Also with an old copy of destinations.yaml that does not know it.
+        with registry._writing():
+            registry._set(token, used=False, consumed_by=None)
+        fails("manage_bitcoin", {"amount_sats": 500}, "tb1qonce", token, reason="used before")
+        assert registry.lookup(token)[0] == "ok", "it leaves what the operator wrote"
 
         fails("manage_lightning", {"amount_sats": 1000}, "lntbs5000n1p", reason="5000000 msat")
         fails("manage_lightning", {"amount_sats": 1000}, "lntbs1000n1pstale", reason="expired")
         fails("defund_ecash", {"token": "cashuBforeign"}, reason="pinned mint")
         fails("defund_ecash", {"token": "cashuBdollars"}, reason="usd")
         fails("fund_ecash", {"amount_sats": 7000}, reason="allowance")
+        fails("fund_ecash", {"amount_sats": 5001}, reason="ladder")
         fails("frobnicate_op", {"x": 1}, reason="unknown op")
-        (work / "inbound").write_text("100")
-        fails("defund_ecash", {"token": "cashuBgood"}, reason="can receive 100 sats")
-        (work / "fee").write_text("3001")
+        (work / "fee").write_text("2001")
         token = fails("manage_bitcoin", {"amount_sats": 500}, "tb1q", reason="SPACER_MAX_FEE_SATS")
         assert registry.lookup(token)[0] == "ok"
-        os.environ["SPACER_MAX_FEE_SATS"] = "3001"
+        os.environ["SPACER_MAX_FEE_SATS"] = "3002"
         assert run("manage_bitcoin", {"amount_sats": 500}, "tb1q")[0]["status"] == "sent"
         os.environ["SPACER_MODE"] = "lightning"
         fails("fund_ecash", {"amount_sats": 1000}, reason="switched off")
         os.environ["SPACER_MODE"] = "ecash"
         approve("fund_ecash", "defund_ecash", "manage_lightning")
         fails("manage_bitcoin", {"amount_sats": 500}, "tb1q", reason="standing approval")
+        approve("manage_bitcoin", "manage_lightning", "fund_ecash", "defund_ecash")
 
-        # --- the node says that it paid nothing: all is as before ----
-        token = fails("manage_lightning", {"amount_sats": 1000}, "lntbs1000n1pnoroute",
-                      reason="NO_ROUTE", moves=1)
-        assert registry.lookup(token)[0] == "ok", "a payment that never was must not burn it"
+        # --- the node or the mint says no: all is as before ----------
+        for op, sats, real, reason in (
+            ("manage_lightning", 1000, "lntbs1000n1pnoroute", "NO_ROUTE"),
+            ("manage_lightning", 1000, "lntbs1000n1pourown", "self-payments"),
+            ("manage_bitcoin", 500, "tb1qpoor", "insufficient funds"),
+        ):
+            token = fails(op, {"amount_sats": sats}, real, reason=reason, moves=1)
+            assert registry.lookup(token)[0] == "ok", "a payment that never was must not burn it"
+            fails(op, {"amount_sats": sats}, real, token, reason=reason, moves=1)
+        os.environ["SPACER_MODE"] = "onchain"
+        fails("manage_bitcoin", {"amount_sats": 500}, "tb1qlocked", reason="-13", moves=1)
+        os.environ["SPACER_MODE"] = "ecash"
+        fails("defund_ecash", {"token": "cashuBspent"}, reason="already spent", moves=1)
+        assert _look_at is None
 
         # --- nobody knows: the destination and the sats stay spent ---
         token = unknown("manage_lightning", {"amount_sats": 1000}, "lntbs1000n1phangup",
                         reason="Unavailable")
         assert registry.lookup(token)[0] == "used"
-        (work / "mint_down").touch()
+        unknown("defund_ecash", {"token": "cashuBsilence"}, reason="timeout")
+        spent = ecash.outstanding_sats()
+        (work / "no_coins").touch()
         unknown("fund_ecash", {"amount_sats": 5000}, reason="Mint Error")
-        assert ecash.outstanding_sats() == 5000
+        assert ecash.outstanding_sats() == spent + 5002
         fails("fund_ecash", {"amount_sats": 5000}, reason="allowance")
+        (work / "no_coins").unlink()
 
-        # --- a defund: our node decides whether it was paid ----------
-        (work / "inbound").write_text("30000")
-        (work / "paid4849").unlink()
-        (work / "melts").unlink()
+        # --- a payment that was made stays one, whatever fails later --
+        payload, token = run("manage_bitcoin", {"amount_sats": 500}, "tb1qtypo")
+        assert payload["status"] == "sent", payload
+        assert last("manage_bitcoin_executed")["txid"] == "a" * 64
+        text = (work / "destinations.yaml").read_text()
+        (work / "destinations.yaml").write_text(text.removesuffix("{\n"))
+        handle, _ = submit("manage_bitcoin", {"amount_sats": 500}, "tb1q")
+        finish_action, timing.finish_action = timing.finish_action, None  # calling it raises
+        try:
+            execute_due_actions(now=far)
+            raise AssertionError("must raise")
+        except TypeError:
+            timing.finish_action = finish_action
+        before = len(lines("moved"))
+        assert outcome(handle)["status"] == "sent" and len(lines("moved")) == before
+        assert last("action_interrupted") is None and not _outcomes
+
+        # --- our own node decides whether the sats came back ---------
+        held, out = int((work / "held").read_text()), ecash.outstanding_sats()
         (work / "mint_lies").touch()
-        unknown("defund_ecash", {"token": "cashuBgood"}, reason="has not paid us")
-        assert ecash.outstanding_sats() == 5000
-        assert (work / "melts").read_text() == "pay\n", "it must not get more of our coins"
-        (work / "mint_lies").unlink()
-        (work / "no_answer").touch()  # paid, but the wallet does not know
         assert run("defund_ecash", {"token": "cashuBgood"})[0]["status"] == "defunded"
-        assert ecash.outstanding_sats() == 0
+        look()
+        assert "has not paid us" in last("ecash_melt_failed")["reason"], last("ecash_melt_failed")
+        assert ecash.outstanding_sats() == out
+        # Two looks later they arrive after all.
+        lied = last("ecash_melt_started")
+        look()
+        (work / f"paid-{lied['payment_hash'][4:]}").touch()
+        (work / "mint_lies").unlink()
+        look()
+        assert ecash.outstanding_sats() <= out - lied["amount_sats"]
+        while _look_at is not None:
+            look()
+        # Paid, but the wallet does not know.
+        (work / "no_answer").touch()
+        assert run("defund_ecash", {"token": "cashuBgood"})[0]["status"] == "defunded"
+        look()
+        assert _look_at is None
+        assert last("ecash_melt_started")["payment_hash"] not in ecash.expected()
+        (work / "no_answer").unlink()
+        # Our channels have room for less, and the petitioner does not
+        # notice. The rest follows when they have more.
+        (work / "inbound").write_text("3000")
+        assert run("defund_ecash", {"token": "cashuBgood"})[0]["status"] == "defunded"
+        look()
+        assert last("ecash_melt_started")["amount_sats"] == 2000
+        (work / "inbound").write_text("900")
+        look()
+        assert "no room" in last("ecash_melt_failed")["reason"]
+        (work / "inbound").write_text("30000")
+        look()
+        assert last("ecash_melt_started")["amount_sats"] > 2800
+        while _look_at is not None:
+            look()
 
-        # --- a node that is not ready: wait, then give up ------------
+        really_look_later(10)
+        assert 5 < _look_at - time.monotonic() < 11 and _looks == 10
+        _look_at = None
+
+        # --- a node or a mint that is not ready: wait, then give up ---
         (work / "node_down").touch()
         handle, token = submit("manage_lightning", {"amount_sats": 1000}, "lntbs1000n1p")
         assert outcome(handle) is None
@@ -983,7 +1225,18 @@ esac
         execute_due_actions(now=far)
         assert "in time" in last("action_not_sent")["reason"]
         assert registry.lookup(token)[0] == "ok"
+        payload, _ = run("defund_ecash", {"token": "cashuBgood"})
+        assert payload["status"] == "defunded", "a defund does not need our node"
+        look()
+        assert "refused" in last("ecash_melt_failed")["reason"]
         (work / "node_down").unlink()
+        (work / "mint_down").touch()
+        for op, params in (("fund_ecash", {"amount_sats": 1000}), ("defund_ecash", {"token": "cashuB"})):
+            handle, _ = submit(op, params)
+            assert outcome(handle) is None
+            assert "mint" in last("action_postponed")["reason"]
+            timing.finish_action(handle, {})
+        (work / "mint_down").unlink()
 
         # --- after a power cut ---------------------------------------
         cut, token = submit("manage_lightning", {"amount_sats": 1000}, "lntbs1000n1p")
@@ -991,12 +1244,12 @@ esac
         overdue, _ = submit("manage_lightning", {"amount_sats": 1000}, "lntbs1000n1p")
         with state.connect() as conn:
             conn.execute("UPDATE pending_actions SET ready_at = 1")
-        before = moved()
+        before = len(lines("moved"))
         spread_overdue_actions()
         assert timing.due_actions() == [], "overdue actions must get a fresh delay"
         assert outcome(cut) == {"status": "unknown"}
         assert last("action_interrupted") == {"handle": cut, "op": "manage_lightning"}
-        assert results.poll(overdue)[1]["status"] == "sent" and moved() == before + 1
+        assert results.poll(overdue)[1]["status"] == "sent" and len(lines("moved")) == before + 1
         assert registry.lookup(token)[0] == "used"
         # The same for a result that was delivered, but not dropped.
         timing.enqueue_result(overdue, {"status": "sent"})
@@ -1013,8 +1266,10 @@ esac
         os.environ["SPACER_DRAIN_TICK_S"] = "0.01"
         timing_due = timing.due_results
         timing.due_results = None  # calling it raises
+        _look_at = None
         start_background_drainer()
         start_background_drainer()  # idempotent
+        assert _look_at is not None, "the last run may have left something in the wallet"
         while not last("executor_tick_error"):
             time.sleep(0.01)
         assert last("executor_tick_error")["job"] == "deliver_due_results"

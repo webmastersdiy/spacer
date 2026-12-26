@@ -68,6 +68,8 @@ if conf.get("down"):
     sys.stderr.write("error: could not connect to the server\n"); sys.exit(1)
 
 def pay(what, sats, to):
+    if conf.get("refuses"):
+        sys.stderr.write(conf["refuses"][1] + "\n"); sys.exit(conf["refuses"][0])
     with open(here / "payments.log", "a") as f:
         f.write(json.dumps({{"what": what, "sats": sats, "to": to}}) + "\n")
         f.flush(); os.fsync(f.fileno())
@@ -102,6 +104,8 @@ if me == "bitcoin-cli":
         print('{{"feerate": 0.00002000, "blocks": 6}}')
     elif words[0] == "walletcreatefundedpsbt":
         print('{{"psbt": "cHNidP8", "changepos": 0, "fee": ' + btc(conf.get("fee_sat", 200)) + '}}')
+    elif words[0] == "gettransaction":
+        print('{{"fee": -' + btc(conf.get("fee_sat", 200)) + '}}')
     elif words[0] == "sendtoaddress":
         to = named.get("address") or words[1]
         amount = named.get("amount") or words[2]
@@ -117,6 +121,11 @@ elif me == "lncli":
         print(json.dumps({{"total_balance": str(conf.get("wallet_sats", 50000))}}))
     elif words[0] == "channelbalance":
         print(json.dumps({{"local_balance": {{"sat": str(conf.get("channel_sats", 50000))}}, "remote_balance": {{"sat": "50000"}}}}))
+    elif words[0] == "listchannels":
+        print(json.dumps({{"channels": [{{"remote_balance": str(conf.get("room_sats", 50000) + 1000),
+                                       "remote_constraints": {{"chan_reserve_sat": "1000"}}}}]}}))
+    elif words[0] == "listchaintxns":
+        print(json.dumps({{"transactions": [{{"tx_hash": "cd" * 32, "total_fees": str(conf.get("fee_sat", 200))}}]}}))
     elif words[0] == "estimatefee":
         print(json.dumps({{"fee_sat": str(conf.get("fee_sat", 200)), "sat_per_vbyte": str(conf.get("sat_per_vbyte", 2))}}))
     elif words[0] == "sendcoins":
@@ -130,7 +139,8 @@ elif me == "lncli":
         pay("lightning", invoice_msat(opt("--pay_req")) // 1000, opt("--pay_req"))
         print(json.dumps({{"status": "SUCCEEDED", "payment_hash": "ef" * 32, "fee_msat": "1000"}}))
     elif words[0] == "addinvoice":
-        ours = "lntbs" + str(int(opt("--amt")) * 10) + "n1ptoournode"
+        unique = "".join("acdefghjkl"[int(digit)] for digit in str(time.time_ns()))
+        ours = "lntbs" + str(int(opt("--amt")) * 10) + "n1ptoournode" + unique
         print(json.dumps({{"payment_request": ours, "r_hash": ours.encode().hex()}}))
     elif words[0] == "lookupinvoice":
         ours = bytes.fromhex(words[1]).decode()
@@ -142,30 +152,37 @@ elif me == "lncli":
     else:
         sys.exit("fake lncli: unknown " + words[0])
 elif me == "cashu":
+    # What the wallet in this directory holds.
+    purse = here / ("held-" + Path(os.environ["CASHU_DIR"]).name)
+    held = int(purse.read_text()) if purse.exists() else 0
+    def change(sats):
+        purse.write_text(str(held + sats)); print("Balance: %d sat" % (held + sats))
     if words[0] == "invoice" and "--id" not in args:
         print("Invoice: lntbs" + str(int(words[1]) * 10) + "n1pfakemintquote\n\ncashu invoice " + words[1] + " --id QUOTE" + str(time.time_ns()))
     elif words[0] == "invoice":
         if conf.get("mint_refuses"):
             sys.stderr.write("Mint Error: quote not paid\n"); sys.exit(1)
-        time.sleep(conf.get("mint_delay_s", 0)); print("Tokens minted.")
+        time.sleep(conf.get("mint_delay_s", 0)); print("Tokens minted."); change(int(words[1]))
     elif words[0] == "send":
-        print("cashuBfaketokenfromthestandinmintworth_" + words[-1])
-    elif words[0] == "balance":
-        print("Balance: 0 sat")
+        change(-int(words[-1])); print("cashuBfaketokenfromthestandinmintworth_" + words[-1])
+    elif words[0] in ("balance", "burn") or "--all" in args:
+        change(0)
     elif words[0] == "decode":
         print(json.dumps({{"m": "https://mint.example.test", "u": "sat", "t": [{{"i": "00", "p": [{{"a": int(words[1].split("_")[-1])}}]}}]}}))
     elif words[0] == "receive":
-        print("Received tokens.")
+        if "spent" in words[1]:
+            sys.stderr.write("Exception: Mint Error: proofs already spent (Code: 11001)\n"); sys.exit(1)
+        change(int(words[1].split("_")[-1]))
     elif words[0] == "info":
         print("Version: " + conf.get("cashu_version", "0.1") + "\nMints:")
         print("no connection" if conf.get("mint_down") else "        - Supported NUTS: NUT-4")
     elif words[0] == "pay":
         sats = invoice_msat(words[-1]) // 1000
-        if sats == 4850:  # so does a real one, see melt() in the executor
+        if sats == 4850:  # at times a real one does that, too
             print("Error paying invoice: not enough inputs provided for melt."); sys.exit()
         if not conf.get("mint_lies"):
             pay("melt", sats, words[-1])
-        print("Invoice paid. (Preimage: 00).")
+        change(-sats); print("Invoice paid. (Preimage: 00).")
     else:
         sys.exit("fake cashu: unknown " + words[0])
 '''
@@ -252,6 +269,13 @@ class Rig:
             [sh, str(script), *map(str, args)], env=self.env, capture_output=True, text=True, timeout=60,
         )
 
+    def recover(self, wallet):
+        """arbiter/bin/recover-ecash."""
+        return subprocess.run(
+            [sys.executable, str(REPO / "arbiter/ops/recover_ecash.py"), wallet],
+            env=self.env, capture_output=True, text=True, timeout=60,
+        )
+
     def git(self, root, *args):
         return subprocess.run(
             ["git", "-C", str(root), *args], env=self.env, capture_output=True, text=True, timeout=60,
@@ -281,6 +305,11 @@ class Rig:
         with socket.socket() as s:
             s.settimeout(1)
             return s.connect_ex(("127.0.0.1", self.port)) == 0
+
+    def stop(self):
+        """An orderly stop."""
+        os.kill(self.proc.pid, signal.SIGTERM)
+        assert self.proc.wait(timeout=30) == 0, (self.dir / "arbiter.out").read_text()
 
     def power_cut(self):
         """Kill the arbiter and everything it started, without warning."""
@@ -402,7 +431,7 @@ def good_day_with_lnd(rig):
 
 @case
 def good_day_with_ecash(rig):
-    """eCash comes, goes back, and only then is the allowance free again."""
+    """eCash comes and goes back; the allowance is free again when our node has the sats."""
     r = rig(mode="ecash")
     r.allowance(5000)
     r.start()
@@ -411,6 +440,7 @@ def good_day_with_ecash(rig):
     assert r.outcome(r.ask(op="fund_ecash", amount_sats=1000)["handle"])["status"] == "failed"
     back = r.outcome(r.ask(op="defund_ecash", token=funded["token"])["handle"])
     assert back == {"status": "defunded", "amount_sats": 5000}, back
+    r.until(lambda: r.events("ecash_ledger_defund"), 30, "the sats to come back")
     assert r.outcome(r.ask(op="fund_ecash", amount_sats=1000)["handle"])["status"] == "funded"
     paid = [(p["what"], p["sats"]) for p in r.payments()]
     assert paid == [("lightning", 5000), ("melt", 4849), ("lightning", 1000)], paid
@@ -535,8 +565,56 @@ def allowance_after_a_lost_funding(rig):
     r.node()
     assert r.outcome(r.ask(op="fund_ecash", amount_sats=5000)["handle"])["status"] == "failed"
     assert len(r.payments()) == 1, "funded past the allowance"
-    # The operator can only claim the money back with the quote number.
-    assert any("QUOTE" in json.dumps(e) for e in r.events()), "the mint quote id is not in the audit log"
+
+
+@case
+def power_cut_during_a_funding(rig):
+    """The operator gets the coins of a cut-off funding back, and then the allowance is free."""
+    r = rig(mode="ecash")
+    r.allowance(2000)
+    r.node(mint_delay_s=30)
+    r.start()
+    lost = r.ask(op="fund_ecash", amount_sats=2000)["handle"]
+    r.until(lambda: any("--id" in c for c in r.calls("cashu", "invoice")), 30, "the mint to be asked")
+    r.power_cut()
+    r.node()
+    r.start()
+    assert r.outcome(lost)["status"] == "unknown"
+    refused = r.recover(lost)
+    assert refused.returncode == 1 and "another arbiter is running" in refused.stderr, refused
+    r.stop()
+    found = r.recover(lost)
+    assert found.returncode == 0 and "2000 sats are back" in found.stdout, found
+    assert r.recover(lost + "x").returncode == 1
+    r.start()
+    r.until(lambda: r.events("ecash_ledger_defund"), 90, "the sats to come back")
+    assert r.outcome(r.ask(op="fund_ecash", amount_sats=1000)["handle"])["status"] == "funded"
+
+
+@case
+def token_that_the_mint_refuses(rig):
+    """A worthless token ends as failed, whatever our channels could receive."""
+    r = rig(mode="ecash")
+    r.start()
+    for sats in (5000, 50_000_000):
+        assert r.outcome(r.ask(op="defund_ecash", token=f"cashuBspent_{sats}")["handle"]) == {"status": "failed"}
+
+
+@case
+def channels_without_room(rig):
+    """The petitioner does not notice how much our channels can receive."""
+    r = rig(mode="ecash")
+    r.node(room_sats=0)
+    r.start()
+    back = r.outcome(r.ask(op="defund_ecash", token="cashuBgood_2000")["handle"])
+    assert back == {"status": "defunded", "amount_sats": 2000}, back
+    r.until(lambda: r.events("ecash_melt_failed"), 20, "the first look")
+    assert not r.payments()
+    r.node(room_sats=500)
+    r.until(lambda: r.payments(), 60, "a part of it")
+    r.node()
+    r.until(lambda: len(r.payments()) >= 2, 90, "the rest")
+    assert sum(p["sats"] for p in r.payments()) > 1900, r.payments()
 
 
 @case
@@ -547,7 +625,8 @@ def mint_claims_to_have_paid(rig):
     r.start()
     token = r.outcome(r.ask(op="fund_ecash", amount_sats=5000)["handle"])["token"]
     r.node(mint_lies=True)
-    assert r.outcome(r.ask(op="defund_ecash", token=token)["handle"], 120)["status"] == "unknown"
+    assert r.outcome(r.ask(op="defund_ecash", token=token)["handle"])["status"] == "defunded"
+    r.until(lambda: len(r.events("ecash_melt_failed")) >= 2, 60, "the operator to hear about it")
     assert r.outcome(r.ask(op="fund_ecash", amount_sats=5000)["handle"])["status"] == "failed"
     assert len(r.payments()) == 1, r.payments()
 
@@ -958,11 +1037,23 @@ def host_check(rig):
         assert good.returncode == 0, good.stdout + good.stderr
         assert "50,000 sats" in good.stdout and "1 destinations" in good.stdout, good.stdout
     assert "mint.example.test answers" in good.stdout, good.stdout
+    with open(r.dir / "state/audit.log", "a") as f:
+        for event, payload in (
+            ("action_outcome_unknown", {"op": "fund_ecash", "handle": "FUNDING"}),
+            ("action_interrupted", {"op": "manage_bitcoin", "handle": "SENDING"}),
+            ("ecash_recovered", {"wallet": "FUNDING", "amount_sats": 1000}),
+            ("ecash_ledger_fund", {"outstanding_after_sats": 1003}),
+            ("ecash_melt_failed", {"reason": "the mint is down"}),
+        ):
+            f.write(json.dumps({"ts": "2026-12-25T12:00:00Z", "event": event, "payload": payload}) + "\n")
     before = len(r.events())
     r.approve(None, text="approvals:\n  - op: manage_bitcoin\n    destination: any\n")
     r.node(chain="main", mint_down=True)
     os.chmod(root, 0o755)
     bad = check("ecash")
+    for said in ('manage_bitcoin SENDING ended as "unknown"', "1,003 sats went to the mint", "last try 2026-12-25"):
+        assert said in bad.stdout, bad.stdout
+    assert "FUNDING" not in bad.stdout, bad.stdout
     assert bad.returncode == 1 and bad.stdout.count("\nFIX") == 5, bad.stdout + bad.stderr
     for problem in ("not signet", "max_amount_sats", "chmod 700", "not version", "mint does not answer"):
         assert problem in bad.stdout, (problem, bad.stdout)

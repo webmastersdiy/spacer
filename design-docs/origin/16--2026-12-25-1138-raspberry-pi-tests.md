@@ -59,7 +59,7 @@ Each step starts when the one before it holds. Up to T1 there is no money on the
 | T4 | The power goes: during the delay, right after `action_started`, right after the payment. Several times each; `echo b > /proc/sysrq-trigger` for most, the real plug for some | Never a second payment. At most the interrupted one is `unknown`, and the audit log and the node together say what became of it |
 | T5 | The connection goes: the tunnel after a request and before its reply, the Pi's internet during a payment | A result can be fetched again; nothing is paid twice |
 | T6 | Lightning, with one small channel: good, expired and mismatched invoices, no route, a payment that hangs, one power cut | As in T3 and T4, and the channel survives |
-| T7 | eCash: there and back; the reply with the token gets lost; the mint is gone in the middle; a power cut between paying the mint and the token | The ledger says what is outstanding. What gets stuck can be fetched by hand, the way the docs say |
+| T7 | eCash: there and back; the reply with the token gets lost; the mint is gone in the middle; a power cut between paying the mint and the token | The ledger is right: what left the node minus what came back. `bin/recover-ecash` gets back what was cut off |
 | T8 | A week of small requests at odd hours, with a reboot and an outage in it | The four books agree at the end; no error in the journal that nobody can explain; memory and disk grow as expected |
 | T9 | The exam: the petitioner's session writes down all it believes about the operator, after trying what it can through the port. Then that is compared with the truth | It has nothing that doc 12 promises to hide, except by the known gaps in §7 |
 | T10 | Everything back: eCash, channel, coins | Start minus fees is end |

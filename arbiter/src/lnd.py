@@ -48,6 +48,7 @@ latency normalization) cover that link in aggregate.
 Stdlib only.
 """
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -78,6 +79,15 @@ DEFAULT_TIMEOUT_S = 60.0
 # Fees are chosen so that a transaction confirms in about an hour.
 FEE_TARGET_BLOCKS = 6
 
+# What LND says when it refuses a payment before anything has left. The
+# first one also stands for the reserve that it keeps for its channels.
+_REFUSED = (
+    "insufficient funds",
+    "fee preference too low",
+    "self-payments not allowed",
+    "invoice expired",
+)
+
 
 class LndError(Exception):
     """Raised on any lncli failure: non-zero exit, timeout, binary
@@ -91,6 +101,10 @@ class LndError(Exception):
     def __init__(self, message, stdout=""):
         super().__init__(message)
         self.stdout = stdout
+
+
+class Refused(LndError):
+    """LND said no before anything left. So nothing was paid."""
 
 
 def _bin_path():
@@ -190,6 +204,17 @@ def _run_json(*args):
         raise LndError("lncli output was not valid JSON")
 
 
+def _run_payment(*args):
+    """The same for a call that moves money. Raises Refused if LND said
+    no at once."""
+    try:
+        return _run_json(*args)
+    except LndError as e:
+        if any(text in str(e) for text in _REFUSED):
+            raise Refused(str(e), e.stdout) from None
+        raise
+
+
 # Read-only RPCs. These return precise values; the gateway bands
 # and aggregates them on the way out (§4.1).
 
@@ -224,6 +249,17 @@ def channelbalance():
     return _run_json("channelbalance")
 
 
+def receivable_sats():
+    """The most that our active channels could receive right now. The
+    peer must keep a reserve in each of them, about 1 %, which
+    channelbalance() counts as if we could get it."""
+    channels = _run_json("listchannels", "--active_only")["channels"]
+    return sum(
+        max(0, int(c["remote_balance"]) - int(c["remote_constraints"]["chan_reserve_sat"]))
+        for c in channels
+    )
+
+
 def not_ready(channels):
     """Why no payment may start right now, or None if one may. Raises
     LndError if the node does not answer at all. channels says whether
@@ -244,13 +280,28 @@ def not_ready(channels):
 def estimatefee(address, amount_sat):
     """What sending amount_sat to address would cost right now: (fee in
     sats, fee rate in sat/vB). Nothing is sent. Raises LndError if the
-    wallet cannot pay the amount plus the fee."""
+    wallet cannot pay the amount plus the fee.
+
+    LND cuts the decimals off the rate that it shows, and sendcoins()
+    takes whole numbers only. What was cut off can be the difference
+    between relayed and not, so the rate here is one higher."""
     out = _run_json(
         "estimatefee",
         f"--conf_target={FEE_TARGET_BLOCKS}",
         json.dumps({address: int(amount_sat)}),
     )
-    return int(out["fee_sat"]), max(1, int(out["sat_per_vbyte"]))
+    shown = int(out["sat_per_vbyte"])
+    return math.ceil(int(out["fee_sat"]) * (shown + 1) / max(1, shown)), shown + 1
+
+
+def paidfee(txid):
+    """The fee in sats that an on-chain payment of our own really cost.
+    LND chooses the coins anew when it sends, so that can differ from
+    what estimatefee() said."""
+    for tx in _run_json("listchaintxns")["transactions"]:
+        if tx["tx_hash"] == txid:
+            return int(tx["total_fees"])
+    raise LndError(f"LND does not know the transaction {txid}")
 
 
 def decodepayreq(payment_request):
@@ -272,8 +323,9 @@ def lookupinvoice(payment_hash):
 # reaches this module, so the destination arg is always
 # operator-approved by construction (§4.7).
 #
-# LndError does not prove that nothing was sent: the answer can get
-# lost after the payment. The caller must not pay again.
+# Refused means that nothing was sent. Any other LndError does not
+# prove that: the answer can get lost after the payment. The caller
+# must not pay again.
 
 def sendcoins(address, amount_sat, sat_per_vbyte, label):
     """Send amount_sat satoshis on-chain to address. Returns the
@@ -308,7 +360,7 @@ def sendcoins(address, amount_sat, sat_per_vbyte, label):
     - label stays in our own wallet. `lncli listchaintxns` shows it, so
       a send whose answer got lost can be found again.
     """
-    out = _run_json(
+    out = _run_payment(
         "sendcoins",
         f"--addr={address}",
         f"--amt={amount_sat}",
@@ -358,7 +410,7 @@ def payinvoice(payment_request, fee_limit_sat):
       real invoice before this function is called.
     """
     try:
-        return _run_json(
+        return _run_payment(
             "payinvoice", "-f", "--json",
             f"--fee_limit={int(fee_limit_sat)}",
             f"--timeout={max(1, int(_timeout_s() / 2))}s",
@@ -480,8 +532,20 @@ case "$1" in
   channelbalance)
     printf '{{"local_balance":{{"sat":"50000","msat":"50000000"}},"remote_balance":{{"sat":"30000","msat":"30000000"}}}}'
     ;;
+  listchannels)
+    printf '{{"channels":[{{"remote_balance":"30000","remote_constraints":{{"chan_reserve_sat":"1000"}}}},'
+    printf '{{"remote_balance":"200","remote_constraints":{{"chan_reserve_sat":"1000"}}}}]}}'
+    ;;
   sendcoins)
+    case "$*" in
+      *poor*) echo "[lncli] rpc error: code = Unknown desc = insufficient funds available to construct transaction" >&2; exit 1;;
+      *lost*) echo "[lncli] rpc error: code = Unavailable" >&2; exit 1;;
+    esac
     printf '{{"txid":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}'
+    ;;
+  listchaintxns)
+    printf '{{"transactions":[{{"tx_hash":"ff","total_fees":"1"}},'
+    printf '{{"tx_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","total_fees":"430"}}]}}'
     ;;
   estimatefee)
     printf '{{"fee_sat":"283","feerate_sat_per_byte":"2","sat_per_vbyte":"2"}}'
@@ -498,6 +562,10 @@ case "$1" in
         ;;
       *hangup*)
         echo "[lncli] rpc error: code = Unavailable" >&2
+        exit 1
+        ;;
+      *ourown*)
+        echo "[lncli] rpc error: code = Unknown desc = self-payments not allowed" >&2
         exit 1
         ;;
     esac
@@ -546,6 +614,7 @@ esac
 
         cbal = channelbalance()
         assert cbal["local_balance"]["sat"] == "50000", cbal
+        assert receivable_sats() == 29000, "without the reserves"
 
         # Ready only on the configured network, and for Lightning only
         # with a channel.
@@ -555,13 +624,28 @@ esac
         assert "signet" in not_ready(channels=False)
         del os.environ["SPACER_NETWORK"]
 
-        # The fee, and then a send at exactly that rate.
+        # The fee, and then a send at exactly that rate. LND showed 2,
+        # which can be anything below 3.
         good_addr = "tb1qexampleaddressexampleaddressexample0"
         good_amt = 50000
-        assert estimatefee(good_addr, good_amt) == (283, 2)
-        txid = sendcoins(good_addr, good_amt, 2, "handle1")
+        assert estimatefee(good_addr, good_amt) == (425, 3)
+        txid = sendcoins(good_addr, good_amt, 3, "handle1")
         assert txid == "0123456789abcdef" * 4, txid
-        assert "--sat_per_vbyte=2 --label=handle1" in argv_log.read_text()
+        assert "--sat_per_vbyte=3 --label=handle1" in argv_log.read_text()
+        assert paidfee(txid) == 430
+
+        # A refusal is not the same as an answer that got lost.
+        for call, expected in (
+            (lambda: sendcoins("poor", good_amt, 3, "h"), Refused),
+            (lambda: sendcoins("lost", good_amt, 3, "h"), LndError),
+            (lambda: payinvoice("lntb1pourown", 10), Refused),
+            (lambda: payinvoice("lntb1phangup", 10), LndError),
+        ):
+            try:
+                call()
+                raise AssertionError("must raise")
+            except LndError as e:
+                assert type(e) is expected, e
 
         # Pay invoice surfaces the JSON dict; status is preserved, also
         # when lncli exits non-zero because the payment failed.
@@ -571,12 +655,6 @@ esac
         assert pay["payment_preimage"] == "deadbeef", pay
         assert "--fee_limit=10 --timeout=30s" in argv_log.read_text()
         assert payinvoice("lntb1pnoroute", 10)["status"] == "FAILED"
-        # No status at all: the caller must not take that for a failure.
-        try:
-            payinvoice("lntb1phangup", 10)
-            raise AssertionError("no answer must raise")
-        except LndError as e:
-            assert "Unavailable" in str(e), e
 
         # An invoice of our own, and whether it was paid. The mint reads
         # the invoice: it must not carry a note.

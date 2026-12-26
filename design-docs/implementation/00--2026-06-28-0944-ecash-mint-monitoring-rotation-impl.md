@@ -45,8 +45,8 @@ and DLEQ.
   **arbiter-local and never reachable through the gateway** - the AI cannot read mint health or the
   detection thresholds (doc 10 §4, the threshold-leakage leak in §8).
 - **Passive capture (M1 / M2 / M4).** Hook the existing fund / defund path: record settled-vs-pending
-  melt outcome (M1), DLEQ pass / fail at receive (M2), and the `ln_routing_fee_msat` / `credited_sats`
-  deltas (M4) the executor already emits (doc 08 findings §2). No new mint-facing traffic, no new
+  melt outcome (M1), DLEQ pass / fail at receive (M2), and what each cycle costs (M4): the ledger already
+  counts what left our node and what came back (doc 07 §8). No new mint-facing traffic, no new
   correlation surface.
 - **Active probing (M3 / M5 / M6).** A scheduler draws the next probe time from a randomized
   distribution - **~30 min mean, full jitter** (doc 10 §9), e.g. an exponential inter-probe interval so

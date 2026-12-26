@@ -181,8 +181,9 @@ def run():
         watch, ["advanced", "ecash", "defund", "--token", t2], "defund_ecash")
     if res4.get("status") != "defunded":
         raise R.StepError(f"D3 defund unexpected: {res4}")
-    show("defund melts the float back to Lightning - the ledger's "
-         "outstanding count returns to zero")
+    watch.wait_for(R.ev("ecash_ledger_defund"), 60, "the sats to come back")
+    show("defund brings the float back to Lightning - only fees and what "
+         "is left in the arbiter's wallet still count as outstanding")
     R.tui_capture(D_DIR, "d3-ecash-defund",
                   ["ecash_defund_executed", "ecash_ledger_defund"])
 

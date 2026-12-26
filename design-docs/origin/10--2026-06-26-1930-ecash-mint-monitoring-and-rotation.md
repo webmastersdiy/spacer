@@ -97,10 +97,10 @@ most signals come **free, in-band**, with no new mint-facing footprint.
 
 | # | Signal | Indicates | Source | Severity |
 |---|---|---|---|---|
-| M1 | **Melt fails to settle** (the "pending exit-0" trap: `cashu pay` returns 0 while the LN payment is only pending; real settlement needs the "Invoice paid"/preimage line) | rug / insolvency / freeze | passive - every defund already checks this (findings §1.2) | **CRITICAL** |
+| M1 | **Melt fails to settle** (the "pending exit-0" trap: `cashu pay` returns 0 while the LN payment is only pending; real settlement needs the "Invoice paid"/preimage line) | rug / insolvency / freeze | passive - every melt already checks this against our own node (`ecash_melt_failed`) | **CRITICAL** |
 | M2 | **DLEQ verification failure** on received proofs | equivocation / counterfeit float | passive - verification is on by default for DLEQ-bearing tokens (findings §1; doc 07 §2) | **CRITICAL** |
 | M3 | **Quote / mint-leg failure or timeout** (quote refused, blinded-output submission errors, mint unreachable) | freeze / downtime / liveness | passive (during fund) + optional active probe (§4) | HIGH |
-| M4 | **Fee drift** - input fee appears where there was none, or the melt-reserve overrun grows beyond the conservative pre-estimate | economic degradation | passive - executor already records `ln_routing_fee_msat` / `credited_sats` (findings §2) | MED |
+| M4 | **Fee drift** - input fee appears where there was none, or the melt-reserve overrun grows beyond the conservative pre-estimate | economic degradation | passive - the ledger counts what left our node and what came back (doc 07 §8) | MED |
 | M5 | **Keyset / pubkey rotation cadence anomaly** (rotation faster than a configured expectation; pubkey change) | instability; anonymity-set collapse (doc 07 §6 T6) | active - `cashu info` / `/v1/info`, already captured per run (findings §6) | MED |
 | M6 | **Version churn** | informational; pairs with M5 to read mint operational health | active - `/v1/info` | LOW |
 

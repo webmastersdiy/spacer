@@ -11,8 +11,8 @@ verification produces no error anywhere: the counterfeit proof is
 simply accepted. So it fails THE BUILD here, loudly.
 
 Whether a melt was really paid is not part of the contract: the
-arbiter asks its own Lightning node (executor._execute_defund_ecash),
-because `cashu pay` exits 0 for a payment that is only pending.
+arbiter asks its own Lightning node (executor._count_arrivals), because
+`cashu pay` exits 0 for a payment that is only pending.
 
 What runs:
 
@@ -24,8 +24,13 @@ What runs:
 2. Live CLI contract, against an ephemeral local nutshell mint
    (FakeWallet backend, loopback only, all state under a temp dir):
      - round trip: 10,000 sat to the petitioner and 5,000 back, by the
-       executor's own fund and defund and by petcli's own receive and
-       send. Only our Lightning node is a stand-in;
+       executor's own functions and by petcli's own receive and send.
+       Only our Lightning node is a stand-in;
+     - a mint that is down is noticed, and a spent token is refused in
+       a way that the arbiter understands: only then it may tell the
+       petitioner that nothing was claimed;
+     - recover_ecash.py gets the coins of a funding back, in whatever
+       step a power cut stopped it, and those of a defund;
      - DLEQ: `cashu send -d` must embed DLEQ on every proof (the
        wallet SKIPS verification for proofs without DLEQ, NUT-12
        optionality, so a token that silently lost its DLEQ fields
@@ -94,6 +99,7 @@ import audit  # noqa: E402
 import ecash  # noqa: E402
 import executor  # noqa: E402
 import lnd  # noqa: E402
+import recover_ecash  # noqa: E402
 import state  # noqa: E402
 import timing  # noqa: E402
 
@@ -473,17 +479,14 @@ def _petcli(cashu_bin, mint_url, workdir, *args):
 
 
 def check_round_trip(checks, cashu_bin, mint_url, workdir):
-    """5,000 sat in an empty wallet is on purpose: nutshell 0.21.0
-    cannot melt that at the first try, see melt() in the executor.
-
-    The mint here pays nobody, so our node's stand-in calls an invoice
+    """The mint here pays nobody, so our node's stand-in calls an invoice
     settled when that many sats have left the arbiter's eCash wallet."""
     import bolt11
 
     invoices = {}
 
     def wallet_sats():
-        return int(re.search(r"Balance: (\d+) sat", ecash.balance()).group(1))
+        return executor._parse_balance(ecash._run("balance"))
 
     def decodepayreq(invoice):
         asked = bolt11.decode(invoice)
@@ -501,8 +504,9 @@ def check_round_trip(checks, cashu_bin, mint_url, workdir):
         return {"state": "SETTLED" if settled else "OPEN", "amt_paid_sat": sats}
 
     lnd.decodepayreq, lnd.addinvoice, lnd.lookupinvoice = decodepayreq, addinvoice, lookupinvoice
-    lnd.payinvoice = lambda invoice, max_fee: {"status": "SUCCEEDED"}
-    lnd.channelbalance = lambda: {"remote_balance": {"sat": "1000000"}}
+    lnd.payinvoice = lambda invoice, max_fee: {"status": "SUCCEEDED", "fee_msat": "2500"}
+    lnd.not_ready = lambda channels: None
+    lnd.receivable_sats = lambda: 1000000
     os.environ["SPACER_TIMING_MODE"] = "test"
     timing._TEST_MINT_GAP_MIN_S = timing._TEST_MINT_GAP_MAX_S = 0.01
     audit.configure(workdir / "audit.log")
@@ -517,12 +521,81 @@ def check_round_trip(checks, cashu_bin, mint_url, workdir):
     params = {"token": executor._parse_token(sent)}
     timing.enqueue_action("back", "defund_ecash", params)
     returned = executor._execute_defund_ecash("back", params)
+    for _ in range(5):
+        if executor._look_at is not None:
+            executor._empty_ecash_wallet()
+    # 3 sats for the way there; of the 5,000 a reserve of 150 stays.
+    out = ecash.outstanding_sats()
     checks.check(
         "round trip: 10,000 sat to the petitioner, 5,000 back "
         "(%d invoices)" % len(invoices),
         returned == {"status": "defunded", "amount_sats": 5000}
-        and ecash.outstanding_sats() == 5000,
-        "%s, outstanding %d" % (returned, ecash.outstanding_sats()),
+        and executor._look_at is None and 5153 <= out <= 5155,
+        "%s, outstanding %d" % (returned, out),
+    )
+    try:
+        ecash.receive(params["token"])
+        why = "it was claimed twice"
+    except ecash.EcashError as e:
+        why = "" if isinstance(e, ecash.Refused) else str(e)
+    checks.check("a spent token is refused, and clearly so", not why, why)
+
+
+def check_recovery(checks):
+    """A wallet directory that is put back to an older state is just like
+    one whose program was killed before the mint's answer arrived."""
+
+    def forget(wallet, step):
+        """Do this step, but let the wallet forget that it did."""
+        before = ecash.wallet_dir(wallet + "-before")
+        shutil.copytree(ecash.wallet_dir(wallet), before)
+        step()
+        shutil.rmtree(ecash.wallet_dir(wallet))
+        before.rename(ecash.wallet_dir(wallet))
+
+    def wallet_sats():
+        return executor._parse_balance(ecash._run("balance"))
+
+    def fund(handle):
+        _, quote = executor._parse_mint_quote(ecash.mint_quote(handle, 1000))
+        audit.record("action_started", {
+            "handle": handle, "op": "fund_ecash", "amount_sats": 1000,
+            "mint_quote": quote, "payment_hash": "feed",
+        })
+        return lambda: ecash.mint(handle, 1000, quote)
+
+    def nothing_done(handle):
+        fund(handle)
+
+    def issued_unheard(handle):
+        forget(ecash.fund_wallet(handle), fund(handle))
+
+    def issued(handle):
+        fund(handle)()
+
+    def token_made(handle):
+        fund(handle)()
+        ecash.send(handle, 1000)
+
+    for cut in (nothing_done, issued_unheard, issued, token_made):
+        cut(cut.__name__)
+        before = wallet_sats()
+        found = recover_ecash.recover(cut.__name__)
+        gained = wallet_sats() - before
+        checks.check(
+            "recovery: a funding that was cut off (%s)" % cut.__name__,
+            found == 1000 and 990 <= gained <= 1000,
+            "found %d, gained %d" % (found, gained),
+        )
+    token = executor._parse_token((fund("x")(), ecash.send("x", 1000))[1])
+    before = wallet_sats()
+    forget("own", lambda: ecash.receive(token))
+    lost = before + 1000 - wallet_sats()
+    found = recover_ecash.recover_own()
+    checks.check(
+        "recovery: a defund whose answer got lost",
+        lost == 1000 and 990 <= found == wallet_sats() - before,
+        "lost %d, found %d" % (lost, found),
     )
 
 
@@ -540,14 +613,19 @@ def run_live_contract(checks, cashu_bin, workdir):
     os.environ.setdefault("CASHU_TIMEOUT_S", "60")
 
     mint = EphemeralMint(workdir, port)
+    down = ecash.mint_answers()
     mint.start()
     try:
+        checks.check(
+            "a mint that is down is noticed, and one that is up, too",
+            not down and ecash.mint_answers(),
+        )
         check_round_trip(checks, cashu_bin, mint_url, workdir)
 
         # DLEQ: a DLEQ-bearing handoff token and its corrupted twin.
-        _, quote_id = executor._parse_mint_quote(ecash.mint_quote(1500))
-        ecash.mint(1500, quote_id)
-        token = executor._parse_token(ecash.send(1500))
+        _, quote_id = executor._parse_mint_quote(ecash.mint_quote("dleq", 1500))
+        ecash.mint("dleq", 1500, quote_id)
+        token = executor._parse_token(ecash.send("dleq", 1500))
         claimed = executor._decode_and_pin(ecash, token)
         checks.check(
             "decode: mint pin + value parse (executor._decode_and_pin)",
@@ -584,6 +662,7 @@ def run_live_contract(checks, cashu_bin, workdir):
             "DLEQ-specific, wallet still functional)",
             intact_ok, intact_note,
         )
+        check_recovery(checks)
     finally:
         mint.stop()
 

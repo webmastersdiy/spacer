@@ -180,10 +180,10 @@ def lncli(*args):
 
 
 def arb_cashu(*args):
-    """Operator-side cashu against the ARBITER wallet dir."""
+    """Operator-side cashu against the arbiter's own wallet (ecash.py)."""
     e = arbiter_env()
     p = _run([e["CASHU_BIN"], f"--host={MINT}", *args],
-             env_extra={"CASHU_DIR": e["CASHU_DIR"]}, timeout=180)
+             env_extra={"CASHU_DIR": e["CASHU_DIR"] + "/own"}, timeout=180)
     if p.returncode != 0:
         raise StepError(f"cashu {args[:2]} rc={p.returncode}: {p.stderr[-300:]}")
     return p.stdout
@@ -613,11 +613,12 @@ def cmd_cycle():
         "defund_ecash")
     if res4 != {"status": "defunded", "amount_sats": AMOUNT_FUND}:
         raise StepError(f"defund result unexpected: {res4}")
-    ledger = watch.find(ev("ecash_ledger_defund"))
-    outstanding = (ledger or {}).get("payload", {}).get(
-        "outstanding_after_sats")
-    if outstanding != 0:
-        raise StepError(f"outstanding after defund != 0: {outstanding}")
+    # The petitioner's part ends with the claim, and the sats reach the
+    # node a little later. Fees and the melt reserve stay counted as
+    # outstanding, so the allowance goes up by as much.
+    ledger = watch.wait_for(ev("ecash_ledger_defund"), 60, "the sats to come back")
+    outstanding = ledger["payload"]["outstanding_after_sats"]
+    paths()["allowance"].write_text(f"ecash_allowance_sats: {ALLOWANCE + outstanding}\n")
     pet_end = pet_wallet_balance()
     if pet_end != pet0:
         raise StepError(f"pet wallet not drained: {pet0} -> {pet_end}")

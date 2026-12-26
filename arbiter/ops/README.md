@@ -5,7 +5,8 @@ Installing, starting, snapshotting and auditing a deployed arbiter.
 | File | Role |
 |------|------|
 | `deploy.sh` | Install or update: copies the code into the arbiter's own directory. |
-| `check_host.py` | `bin/check`: is this computer ready? Settings, clock, disk, node, mint, limits. |
+| `check_host.py` | `bin/check`: is this computer ready? Settings, clock, disk, node, mint, limits, and payments that somebody should look up. |
+| `recover_ecash.py` | `bin/recover-ecash`: gets eCash back after an outcome was `unknown`. See below. |
 | `spacer-arbiter.service` | systemd unit for the arbiter. |
 | `snapshot.sh` | The per-minute [git snapshot](../../design-docs/origin/06--2026-05-24-0623-arb-auditability.md). |
 | `spacer-arbiter-snapshot.*`, `snapshot.launchd.plist` | What runs it: systemd (Linux) or launchd (macOS). |
@@ -59,6 +60,24 @@ launchctl load ~/Library/LaunchAgents/spacer.arbiter.snapshot.plist
 
 `audit/arb-status` says after a minute whether the snapshots run.
 
+## When an outcome is `unknown`
+
+The arbiter was cut off, or no answer came from the node or the mint. It
+never tries again by itself, and neither should you before you know what
+happened. `bin/check` lists these actions, and `action_started` in the
+audit log has the details.
+
+| Action | Where to look | And then |
+|---|---|---|
+| `manage_bitcoin` | The node's own list; the payment has the handle as its label: `lncli listchaintxns`, or `bitcoin-cli listtransactions` | If it is not there, nothing was paid. Register the destination again |
+| `manage_lightning` | `lncli trackpayment --json <payment_hash>` | `IN_FLIGHT` can take days: wait. `FAILED`, or no such payment: register the invoice again |
+| `fund_ecash` | Stop the arbiter, `bin/recover-ecash <handle>` | It fetches the coins, or says how to look up whether the mint was paid. If it was not, raise the allowance by that amount: the ledger goes on counting it |
+| `defund_ecash` | Stop the arbiter, `bin/recover-ecash own` | It fetches what the mint has issued. 0 sats: the token still belongs to the petitioner |
+
+**Never put an old copy of `state/` or `config/` back.** It does not know
+which destinations have been paid since, or how much eCash is out. To undo
+an edit in `config/`, edit it again; to go back to older code, deploy it.
+
 ## The petitioner's way in
 
 The arbiter listens on 127.0.0.1 only. A petitioner on another machine
@@ -106,13 +125,19 @@ in `config/arbiter.env`; `bin/check` compares the version. The petitioner
 needs the same program for a wallet of its own (`PETCLI_CASHU_BIN`,
 `MINT_URL`).
 
-A defund leaves up to 3 % in the arbiter's own eCash wallet: what the mint
-could have needed for its Lightning fee, but did not. It adds up. To fetch
+What the petitioner returns goes to your node a little later, except for up
+to 3 %: the mint could need that much for its Lightning fee. It stays in
+the arbiter's own wallet and goes along the next time. To fetch the last of
 it, stop the arbiter and pay an invoice of your own:
 
 ```sh
-CASHU_DIR=~/arbiter/ecash ~/cashu/bin/cashu --host=<mint> pay <invoice>
+CASHU_DIR=~/arbiter/ecash/own ~/cashu/bin/cashu --host=<mint> pay <invoice>
 ```
+
+`ecash/fund-<handle>` is the wallet of one funding. As long as it exists,
+`bin/recover-ecash <handle>` can also take back a token that the petitioner
+has lost, unless somebody has claimed it. Delete it when the petitioner has
+spent or returned that eCash.
 
 ### Moving to another version
 

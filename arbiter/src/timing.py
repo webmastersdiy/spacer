@@ -34,6 +34,9 @@ on disk before the payment begins. So after a power cut every action is
 either untouched, and runs later, or marked as started, and never runs
 again. A result stays in its table until it was delivered.
 
+Nor does a clock that is set back stop anything. A date further ahead
+than the longest delay was written before that: it counts as due.
+
 Several threads use these tables (the request path enqueues, the
 executor's threads drain). Every function is one SQLite transaction,
 so they need no locks of their own.
@@ -62,6 +65,7 @@ _TEST_RESULT_MAX_S = 15.0
 # 5-15s result window in the same proportional sense.
 _TEST_REJECTION_MIN_S = 1.0
 _TEST_REJECTION_MAX_S = 5.0
+_LONGEST_DELAY_S = max(_TEST_ACTION_MAX_S, _TEST_RESULT_MAX_S, _TEST_REJECTION_MAX_S)
 # Mint-boundary intra-execution gap (design doc 07 §6 T1). The eCash
 # executor sleeps one of these between each pair of mint-facing steps
 # in a fund/defund execution (quote -> pay -> issue; swap -> melt) so
@@ -74,13 +78,17 @@ _TEST_REJECTION_MAX_S = 5.0
 _TEST_MINT_GAP_MIN_S = 0.5
 _TEST_MINT_GAP_MAX_S = 2.0
 
-# Three tables, all keyed by the opaque handle returned at submission
+# Three tables are keyed by the opaque handle returned at submission
 # time (§3). pending_actions holds calls awaiting execution against
 # bitcoind/LND; started_actions marks those whose payment has begun;
 # pending_results holds outcomes awaiting delivery to the petitioner via
 # the result registry. ready_at is wall-clock epoch seconds; the arbiter
 # is a controlled host so we trust the system clock at this scale of
 # delay.
+#
+# used_destinations says for good which request has used a one-time
+# destination. config/destinations.yaml says so, too, but the operator
+# edits that file: an older copy of it must not get anybody paid twice.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_actions (
     handle      TEXT PRIMARY KEY,
@@ -106,6 +114,11 @@ CREATE TABLE IF NOT EXISTS pending_results (
 );
 CREATE INDEX IF NOT EXISTS idx_pending_results_ready_at
     ON pending_results(ready_at);
+
+CREATE TABLE IF NOT EXISTS used_destinations (
+    token  TEXT PRIMARY KEY,
+    handle TEXT NOT NULL
+);
 """
 state.register_schema(_SCHEMA)
 
@@ -231,10 +244,10 @@ def due_actions(now=None):
     with state.connect() as conn:
         rows = conn.execute(
             "SELECT handle, op, params_json FROM pending_actions "
-            "WHERE ready_at <= ? "
+            "WHERE (ready_at <= ? OR ready_at > ?) "
             "AND handle NOT IN (SELECT handle FROM started_actions) "
             "ORDER BY ready_at ASC",
-            (cutoff,),
+            (cutoff, cutoff + _LONGEST_DELAY_S),
         ).fetchall()
     return [(handle, op, json.loads(params)) for handle, op, params in rows]
 
@@ -250,14 +263,27 @@ def postpone_action(handle):
     return ready_at
 
 
-def start_action(handle):
-    """Write down that the payment for this action begins now. Once this
-    returns, the action is never handed out again, whatever happens."""
+def start_action(handle, destination=None):
+    """Write down that the payment for this action begins now, and that
+    it uses this one-time destination (a registry token). Once this
+    returns, the action is never handed out again, whatever happens.
+    Returns False, and writes nothing, if the destination was used
+    before."""
     with state.connect() as conn:
+        if conn.execute(
+            "SELECT 1 FROM used_destinations WHERE token = ?", (destination,)
+        ).fetchone():
+            return False
         conn.execute(
             "INSERT INTO started_actions (handle, started_at) VALUES (?, ?)",
             (handle, time.time()),
         )
+        if destination is not None:
+            conn.execute(
+                "INSERT INTO used_destinations (token, handle) VALUES (?, ?)",
+                (destination, handle),
+            )
+    return True
 
 
 def started_actions():
@@ -271,13 +297,16 @@ def started_actions():
         ).fetchall()
 
 
-def finish_action(handle, result):
-    """Queue the outcome of an action and forget the action. One
-    transaction: a power cut leaves both done, or neither."""
+def finish_action(handle, result, nothing_paid=False):
+    """Queue the outcome of an action and forget the action. If nothing
+    was paid, its destination is free again. One transaction: a power
+    cut leaves all of it done, or nothing."""
     with state.connect() as conn:
         _insert_result(conn, handle, result, "result")
         conn.execute("DELETE FROM pending_actions WHERE handle = ?", (handle,))
         conn.execute("DELETE FROM started_actions WHERE handle = ?", (handle,))
+        if nothing_paid:
+            conn.execute("DELETE FROM used_destinations WHERE handle = ?", (handle,))
 
 
 def due_results(now=None):
@@ -287,8 +316,8 @@ def due_results(now=None):
     with state.connect() as conn:
         rows = conn.execute(
             "SELECT handle, result_json, kind FROM pending_results "
-            "WHERE ready_at <= ? ORDER BY ready_at ASC",
-            (cutoff,),
+            "WHERE ready_at <= ? OR ready_at > ? ORDER BY ready_at ASC",
+            (cutoff, cutoff + _LONGEST_DELAY_S),
         ).fetchall()
     return [(handle, json.loads(result), kind) for handle, result, kind in rows]
 
@@ -404,6 +433,24 @@ if __name__ == "__main__":
     assert started_actions() == []
     assert pending_action(h_action) is None
     assert pending_result(h_action)[1:] == ({"status": "failed"}, "result")
+
+    # A one-time destination is used once, unless nothing was paid.
+    for n, (nothing_paid, starts) in enumerate(((True, True), (False, True), (False, False))):
+        enqueue_action(f"h_dest{n}", "send", {})
+        assert start_action(f"h_dest{n}", "TOKEN1") is starts, n
+        assert (started_actions() == [(f"h_dest{n}", "send")]) is starts
+        finish_action(f"h_dest{n}", {}, nothing_paid=nothing_paid)
+        drop_result(f"h_dest{n}")
+
+    # The clock is set back by an hour: everything waiting is due.
+    enqueue_action("h_clock", "send", {})
+    enqueue_result("h_clock2", {})
+    hour_ago = time.time() - 3600.0
+    assert [d[0] for d in due_actions(now=hour_ago)] == ["h_clock"]
+    assert "h_clock2" in [d[0] for d in due_results(now=hour_ago)]
+    finish_action("h_clock", {})
+    drop_result("h_clock")
+    drop_result("h_clock2")
 
     # An outcome that cannot be queued leaves the action where it was.
     enqueue_action("h_whole", "send", {})
