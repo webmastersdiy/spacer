@@ -33,6 +33,7 @@ import http.client
 import itertools
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -57,7 +58,7 @@ ADDRESS_B = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"
 # <dir>/node.json on every call, so a case can change it while the
 # arbiter runs.
 _FAKE = r'''#!{python}
-import json, os, sys, time
+import base64, json, os, sys, time
 from pathlib import Path
 here = Path({here!r})
 me = Path(sys.argv[0]).name
@@ -182,16 +183,26 @@ elif me == "cashu":
     elif words[0] in ("balance", "burn") or "--all" in args:
         change(0)
     elif words[0] == "decode":
-        print(json.dumps({{"m": "https://mint.example.test", "u": "sat", "t": [{{"i": "00", "p": [{{"a": int(words[1].split("_")[-1])}}]}}]}}))
+        kind, sats = words[1].split("_")
+        secret = "dead" if "spent" in kind else "c0de"
+        coins = [{{"a": 1 << n, "s": "%s%060d" % (secret, n),
+                   "c": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"}}
+                 for n in range(60) if int(sats) >> n & 1]
+        print(json.dumps({{"m": "https://mint.example.test", "u": "sat", "t": [{{"i": "0121af46bbae3d89", "p": coins}}]}}))
     elif words[0] == "receive":
-        if "spent" in words[1]:
-            sys.stderr.write("Exception: Mint Error: proofs already spent (Code: 11001)\n"); sys.exit(1)
-        time.sleep(conf.get("mint_delay_s", 0)); change(int(words[1].split("_")[-1]))
+        if words[1].startswith("cashuB"):  # one of its own, see "send"
+            sats = int(words[1].split("_")[-1])
+        else:
+            [given] = json.loads(base64.urlsafe_b64decode(words[1][len("cashuA"):]))["token"]
+            sats = sum(p["amount"] for p in given["proofs"])
+            if given["proofs"][0]["secret"].startswith("dead"):
+                sys.stderr.write("Exception: Mint Error: proofs already spent (Code: 11001)\n"); sys.exit(1)
+        time.sleep(conf.get("mint_delay_s", 0)); change(sats)
     elif words[0] == "info":
         print("Version: " + conf.get("cashu_version", "0.1") + "\nMints:")
         print("            - ID: 00  unit: sat  active: True   fee (ppk): %d" % conf.get("mint_ppk", 100))
         # The real one repeats what the mint said once, unless it is asked to reload.
-        print("no connection" if conf.get("mint_down") and "--reload" in args else "        - Supported NUTS: NUT-4")
+        print("no \x1b[2Jconnection" if conf.get("mint_down") and "--reload" in args else "        - Supported NUTS: NUT-4")
     elif words[0] == "pay":
         sats = invoice_msat(words[-1]) // 1000
         if sats == 4850:  # at times a real one does that, too
@@ -1254,8 +1265,12 @@ def host_check(rig):
         )
     nobody = "root:x:0:0::/root:/bin/bash\nlnd:x:1200:1200::/home/lnd:/usr/sbin/nologin\n"
     computer(nobody, timedatectl="yes", systemctl="enabled", vcgencmd="throttled=0x0", findmnt="/dev/sda2")
-    for unit in (root / "ops").glob("spacer-arbiter*"):
-        shutil.copy(unit, units)
+    # Installed with the command from the README, under any umask.
+    readme = (REPO / "arbiter/ops/README.md").read_text()
+    [install] = re.findall(r"^sudo (install .*) /etc/systemd/system/$", readme, re.M)
+    done = r.shell("-c", f"umask 077; {install.replace('~/arbiter', str(root))} {units}")
+    assert done.returncode == 0 and len(list(units.iterdir())) == 3, done
+    assert {unit.stat().st_mode & 0o777 for unit in units.iterdir()} == {0o644}
     for mode in ("onchain", "ecash"):
         good = check(mode)
         assert good.returncode == 0, good.stdout + good.stderr
@@ -1270,7 +1285,7 @@ def host_check(rig):
             ("action_interrupted", {"op": "manage_bitcoin", "handle": "SENDING"}),
             ("ecash_recovered", {"wallet": "FUNDING", "amount_sats": 1000}),
             ("ecash_ledger_fund", {"outstanding_after_sats": 1003}),
-            ("ecash_melt_failed", {"reason": "the mint is down"}),
+            ("ecash_melt_failed", {"reason": "the mint is \x1b[2Jdown"}),
         ):
             f.write(json.dumps({"ts": "2026-12-25T12:00:00Z", "event": event, "payload": payload}) + "\n")
     before = len(r.events())
@@ -1289,6 +1304,8 @@ def host_check(rig):
     for said in ('manage_bitcoin SENDING ended as "unknown"', "1,003 sats went to the mint", "last try 2026-12-25"):
         assert said in bad.stdout, bad.stdout
     assert "FUNDING" not in bad.stdout, bad.stdout
+    # The mint's words do nothing to the operator's screen.
+    assert bad.stdout.count("\\x1b[2J") == 2 and "\x1b" not in bad.stdout, bad.stdout
     # The node's key is looked at when the node itself is fine.
     r.node()
     assert "admin key" in check("lightning").stdout and "admin key" not in good.stdout

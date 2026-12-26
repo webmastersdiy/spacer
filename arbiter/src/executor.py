@@ -83,6 +83,7 @@ audit-logged for the operator only.
 
 Stdlib only.
 """
+import base64
 import json
 import math
 import os
@@ -317,6 +318,7 @@ def _give_back(handle, op, destination):
     if op == "fund_ecash":
         import ecash
         ecash.record_not_funded(handle)
+        ecash.drop_wallet(ecash.fund_wallet(handle))
 
 
 def _afterwards(write, *args):
@@ -446,8 +448,8 @@ def _execute_fund_ecash(handle, params):
         _afterwards(ecash.record_funded, handle, math.ceil(fee_msat / 1000))
     _mint_gap()
 
-    _keep_trying(lambda: ecash.mint(handle, amount_sats, quote_id))
-    token = _keep_trying(lambda: _parse_token(ecash.send(handle, amount_sats)))
+    wallet = _keep_trying(lambda: ecash.mint(handle, amount_sats, quote_id))
+    token = _keep_trying(lambda: _parse_token(ecash.send(wallet, amount_sats)))
     _afterwards(
         audit.record, "ecash_fund_executed",
         {"handle": handle, "amount_sats": amount_sats, "ln_routing_fee_msat": fee_msat},
@@ -460,8 +462,7 @@ def _execute_defund_ecash(handle, params):
     pinned mint for coins of our own. Then it is spent, and the request
     is over. A token from another mint is refused offline."""
     import ecash
-    token = params["token"]
-    claimed_sats = _decode_and_pin(ecash, token)
+    claimed_sats, token = _check_token(ecash, params["token"])
     if claimed_sats <= _melt_fee_reserve(claimed_sats):
         raise NotSent(f"{claimed_sats} sats are not worth the mint's fees")
     _start(handle, "defund_ecash", params, claimed_sats=claimed_sats)
@@ -477,57 +478,69 @@ def _execute_defund_ecash(handle, params):
     return {"status": "defunded", "amount_sats": claimed_sats}
 
 
-def _decode_and_pin(ecash, token):
-    """Decode the token offline, enforce the operator-pinned mint (doc
-    07 §2), and return its total proof value in sats. Refuses a
-    foreign-mint or zero-value token before any network contact."""
-    pinned = _norm_mint_url(ecash._mint_url())  # raises if unset (doc 07 §2)
+def _check_token(ecash, token):
+    """Take the petitioner's token apart, offline, and check every coin
+    in it (doc 07 §2). Returns what it is worth in sats, and a new token
+    with the same coins and nothing else. Only that one gets as far as
+    our wallet.
+
+    The petitioner chooses every byte of the old one. There are many ways
+    to make the wallet or the mint stumble over such a token half-way,
+    and each would leave us not knowing whether it was taken: an
+    "unknown" that the operator has to look into, as often as the
+    petitioner likes."""
+    pinned = ecash._mint_url()  # raises if unset (doc 07 §2)
     try:
         decoded = json.loads(ecash.decode(token))
     except ValueError:
         raise NotSent("could not decode the token")
-    mint_urls, total = _token_mint_and_value(decoded)
-    if not mint_urls or any(_norm_mint_url(u) != pinned for u in mint_urls):
-        raise NotSent("the token is not from the pinned mint")
     unit = decoded.get("u") or decoded.get("unit") or "sat"
     if unit != "sat":
         raise NotSent(f"the token is in {unit}, not in sats")
-    if total <= 0:
-        raise NotSent("the token has no value")
-    return total
+    coins = _coins(decoded)
+    # A program takes no more than 128 KB in one argument on Linux.
+    if not 0 < len(coins) <= 300:
+        raise NotSent(f"the token has {len(coins)} coins")
+    for mint, coin in coins:
+        if _norm_mint_url(mint) != _norm_mint_url(pinned):
+            raise NotSent("the token is not from the pinned mint")
+        if not _is_plain(**coin):
+            raise NotSent("the token has a coin that is not a plain one")
+    coins = [coin for _, coin in coins]
+    clean = {"token": [{"mint": pinned, "proofs": coins}], "unit": "sat"}
+    clean = base64.urlsafe_b64encode(json.dumps(clean).encode("ascii")).decode("ascii")
+    return sum(coin["amount"] for coin in coins), "cashuA" + clean
 
 
-def _token_mint_and_value(decoded):
-    """Return (set of mint URLs, total sats) from a `cashu decode` dict,
-    handling both serialization shapes:
-
-    - V4 cashuB (the current default): compact keys - top-level "m" is
-      the mint URL, "u" the unit, "t" a list of {"i": keyset, "p":
-      [{"a": amount, "s","c","d"(dleq)}]}.
-    - V3 cashuA (legacy --legacy output): "token" is a list of {"mint":
-      <url>, "proofs": [{"amount": n}]}.
-
-    A single mint per token in practice; the set keeps the pin check
-    honest if a multi-entry token ever spans mints."""
-    # V4 cashuB.
+def _coins(decoded):
+    """(mint URL, coin) for every coin in the output of `cashu decode`. It
+    has two shapes: a cashuB token names one mint and shortens the names
+    of the fields, a cashuA token can have several mints."""
     if isinstance(decoded.get("t"), list):
-        mint = decoded.get("m")
-        mints = {mint} if mint else set()
-        total = sum(
-            int(p.get("a", 0))
-            for e in decoded["t"]
-            for p in (e.get("p") or [])
-        )
-        return mints, total
-    # V3 cashuA.
-    entries = decoded.get("token") or []
-    mints = {e.get("mint") for e in entries if e.get("mint")}
-    total = sum(
-        int(p.get("amount", 0))
-        for e in entries
-        for p in (e.get("proofs") or [])
-    )
-    return mints, total
+        return [
+            (decoded.get("m"), {"id": e.get("i"), "amount": p.get("a"), "secret": p.get("s"), "C": p.get("c")})
+            for e in decoded["t"] for p in e.get("p") or []
+        ]
+    return [
+        (e.get("mint"), {name: p.get(name) for name in ("id", "amount", "secret", "C")})
+        for e in decoded.get("token") or [] for p in e.get("proofs") or []
+    ]
+
+
+def _is_plain(id, amount, secret, C):
+    """Whether a coin has the form that wallets give to theirs: the key
+    set that signed it, a power of two, a random secret without spending
+    conditions, and as the signature a point on secp256k1, the curve
+    y² = x³ + 7."""
+    if not (
+        re.fullmatch("[0-9a-f]{16}|[0-9a-f]{66}", str(id))
+        and type(amount) is int and amount > 0 and amount & (amount - 1) == 0
+        and re.fullmatch("[0-9a-f]{64}", str(secret))
+        and re.fullmatch("0[23][0-9a-f]{64}", str(C))
+    ):
+        return False
+    x, p = int(C[2:], 16), 2 ** 256 - 2 ** 32 - 977
+    return x < p and pow(x ** 3 + 7, (p - 1) // 2, p) == 1
 
 
 _HANDLERS = {
@@ -542,8 +555,14 @@ _HANDLERS = {
 
 # When to look into it next (time.monotonic()), or None: not before the
 # next token was claimed. _looks counts the looks that did not help.
+# There is nothing to look for when the wallet is empty and the mint has
+# paid every invoice that it was given.
 _look_at = None
 _looks = 0
+
+# Less than this waits in the wallet until more comes. Each payment costs
+# a fee, and it shows the mint one more invoice of our node.
+_SMALLEST_MELT_SATS = 500
 
 
 def _look_later(looks=0):
@@ -583,8 +602,9 @@ def _empty_ecash_wallet():
         _count_arrivals(ecash, lnd)
         held_sats = _parse_balance(ecash.tidy())
         spare_sats = held_sats - _melt_fee_reserve(held_sats)
-        if spare_sats <= 0:
-            _look_at = None
+        if spare_sats < _SMALLEST_MELT_SATS:
+            if not ecash.expected():
+                _look_at = None
             return
         most = min(spare_sats, lnd.receivable_sats())
         sats = most - (0, 1, 2, most // 2, most * 3 // 4)[looks % 5]
@@ -606,7 +626,7 @@ def _empty_ecash_wallet():
             raise lnd.LndError(f"the mint has not paid us: {wallet_says.strip()[-100:]}")
         if sats < spare_sats - 2:
             _look_later()  # for the rest
-        else:
+        elif not ecash.expected():
             _look_at = None
     except Exception as e:
         audit.record(
@@ -854,12 +874,14 @@ if __name__ == "__main__":
         # cashu: outputs mirror the formats of the tested version. Every
         # token is worth 5000 sats, and "held" is what the arbiter's own
         # wallet holds. `decode` shows the pinned mint, unless the token
-        # contains "foreign", and sats, unless it contains "dollars". The
+        # contains "foreign", and sats, unless it contains "dollars". It
+        # writes what the mint will do with the token into a secret. The
         # mint refuses to pay the first amount that is asked for.
         "cashu": """#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in --*) shift;; *) break;; esac; done
 cmd="$1"; shift
 echo "$(basename "$CASHU_DIR") $cmd $*" >> "$FAKES/wallets"
+mkdir -p "$CASHU_DIR"
 held=$(cat "$FAKES/held")
 case "$cmd" in
   info) [ -e "$FAKES/mint_down" ] || echo "        - Supported NUTS: NUT-4";;
@@ -874,9 +896,9 @@ case "$cmd" in
   receive)
     if [ "$1" != --all ]; then
       echo receive >> "$FAKES/moved"
-      case "$1" in
-        *spent*) echo "Mint Error: proofs already spent (Code: 11001)" >&2; exit 1;;
-        *silence*) echo "timeout" >&2; exit 1;;
+      case "$(echo "${1#cashuA}" | tr _- /+ | base64 -d)" in
+        *'"secret": "dead'*) echo "Mint Error: proofs already spent (Code: 11001)" >&2; exit 1;;
+        *'"secret": "0ff'*) echo "timeout" >&2; exit 1;;
       esac
       held=$((held + 5000)); echo $held > "$FAKES/held"
     fi
@@ -891,7 +913,9 @@ case "$cmd" in
   decode)
     case "$*" in *foreign*) mint=https://evil.example.test;; *) mint=https://mint.example.test;; esac
     case "$*" in *dollars*) unit=usd;; *) unit=sat;; esac
-    printf '{"t": [{"i": "00ks", "p": [{"a": 4096}, {"a": 904}]}], "m": "%s", "u": "%s"}\\n' "$mint" "$unit";;
+    case "$*" in *spent*) kind=dead;; *silence*) kind=0ff0;; *) kind=c0de;; esac
+    coins=$(for n in 4096 512 256 128 8; do printf ', {"a": %s, "s": "%s%060d", "c": "%s", "d": {"e": "00"}}' $n $kind $n "$POINT"; done)
+    printf '{"t": [{"i": "0121af46bbae3d89", "p": [%s]}], "m": "%s", "u": "%s"}\\n' "${coins#, }" "$mint" "$unit";;
 esac
 """,
         "lncli": """#!/bin/sh
@@ -951,6 +975,8 @@ esac
     (work / "held").write_text("0")
     os.environ.update({
         "FAKES": str(work),
+        # Where every key pair of the curve starts.
+        "POINT": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
         "SPACER_TIMING_MODE": "test",
         "SPACER_SCALE_MODE": "test",
         "SPACER_MODE": "ecash",
@@ -1056,13 +1082,40 @@ esac
         assert _parse_balance("Balance: 1 sat\nReceived 4 sat\nBalance: 4997 sat\n") == 4997
         assert (_melt_fee_reserve(5000), _melt_fee_reserve(10)) == (150, 10)
         assert (max_lightning_fee_sats(500), max_lightning_fee_sats(5000)) == (10, 50)
-        # Both decode shapes: V4 (compact m/t/p/a) and V3.
-        assert _token_mint_and_value(
-            {"t": [{"p": [{"a": 3}, {"a": 2}]}], "m": "https://mint.x", "u": "sat"}
-        ) == ({"https://mint.x"}, 5)
-        assert _token_mint_and_value(
-            {"token": [{"mint": "https://mint.y", "proofs": [{"amount": 7}]}]}
-        ) == ({"https://mint.y"}, 7)
+
+        # A token: both shapes come out as one, with plain coins only.
+        class Wallet:
+            _mint_url = staticmethod(lambda: "https://mint.x")
+            decode = staticmethod(json.dumps)
+
+        def checked(**changes):
+            mint, unit, n = (changes.pop(k, default) for k, default in (("mint", "https://mint.x/"), ("unit", "sat"), ("n", 2)))
+            coin = {"id": "0121af46bbae3d89", "amount": 4, "secret": "ab" * 32, "C": os.environ["POINT"], **changes}
+            short = {"a": coin["amount"], "s": coin["secret"], "c": coin["C"], "d": {"e": "00"}, "w": "x"}
+            old = {"token": [{"mint": mint, "proofs": [{**coin, "dleq": {}, "witness": "x"}]}] * n, "unit": unit}
+            both = [
+                _check_token(Wallet, decoded)
+                for decoded in (old, {"t": [{"i": coin["id"], "p": [short] * n}], "m": mint, "u": unit})
+            ]
+            assert both[0] == both[1], both
+            sats, token = both[0]
+            assert json.loads(base64.urlsafe_b64decode(token.removeprefix("cashuA"))) == {
+                "token": [{"mint": "https://mint.x", "proofs": [coin] * n}], "unit": "sat"}
+            return sats
+
+        assert checked() == 8 and checked(n=300, amount=1, id="01" * 33) == 300
+        for wrong in (
+            {"n": 0}, {"n": 301}, {"mint": "https://mint.y"}, {"mint": None}, {"unit": "usd"},
+            {"id": "00"}, {"id": "9mlfd5vCzgGl"}, {"id": None}, {"amount": 3}, {"amount": 0}, {"amount": -4},
+            {"amount": 4.0}, {"amount": True}, {"amount": "4"}, {"secret": "x"}, {"secret": "ab" * 32 + "\n"},
+            {"secret": '["P2PK", {"nonce": "ab", "data": "02ab", "tags": []}]'}, {"C": "zz"}, {"C": ""},
+            {"C": "04" + "ab" * 32}, {"C": "02" + "0" * 63 + "5"}, {"C": "02" + "f" * 64}, {"C": None},
+        ):
+            try:
+                checked(**wrong)
+                raise AssertionError(f"must be refused: {wrong}")
+            except NotSent:
+                pass
 
         for url, same in (
             ("https://mint.example.test", True), ("https://Mint.Example.test/", True),
@@ -1122,14 +1175,17 @@ esac
         assert "not enough inputs" in last("ecash_melt_failed")["reason"]
         assert ecash.outstanding_sats() == 5002
         look()
-        assert lines("melts") == ["4850", "4849"] and _look_at is None
+        assert lines("melts") == ["4850", "4849"]
         assert ecash.outstanding_sats() == 153, "fees, and what is still in the wallet"
-        assert ecash.expected() == ["hash0"], "it can still be paid"
+        # The mint can still pay the first invoice. So the arbiter goes on
+        # looking until it expires, but not for the 151 sats that are left.
+        for _ in range(2):
+            assert ecash.expected() == ["hash0"] and _look_at is not None
+            look()
         (work / "expired").touch()
-        _look_later()
         look()
         (work / "expired").unlink()
-        assert ecash.expected() == [] and lines("melts")[-1] == "141" and _look_at is None
+        assert ecash.expected() == [] and len(lines("melts")) == 2 and _look_at is None
 
         # --- nothing may move: the answer changed since the gateway --
         run_twice, token = submit("manage_bitcoin", {"amount_sats": 500}, "tb1qonce")
@@ -1200,6 +1256,7 @@ esac
         assert registry.lookup(token)[0] == "ok"
         fails("fund_ecash", {"amount_sats": 1000}, reason="NO_ROUTE", moves=1)
         assert ecash.outstanding_sats() == out, "a funding that never was must not use up the allowance"
+        assert not ecash.wallet_dir(f"fund-handle_{count}").exists(), "nor the disk"
         (work / "no_route").unlink()
         for op, sats, real, reason in (
             ("manage_lightning", 1000, "lntbs1000n1pourown", "self-payments"),
@@ -1234,6 +1291,7 @@ esac
         (work / "no_coins").touch()
         unknown("fund_ecash", {"amount_sats": 5000}, reason="Mint Error")
         assert ecash.outstanding_sats() == spent + 5002
+        assert ecash.wallet_dir(f"fund-handle_{count}").exists(), "its coins can still be fetched"
         fails("fund_ecash", {"amount_sats": 5000}, reason="allowance")
         (work / "no_coins").unlink()
 
@@ -1261,15 +1319,17 @@ esac
         look()
         assert "has not paid us" in last("ecash_melt_failed")["reason"], last("ecash_melt_failed")
         assert ecash.outstanding_sats() == out
-        # Two looks later they arrive after all.
+        # They arrive after all, when the wallet has long been empty.
         lied = last("ecash_melt_started")
-        look()
-        (work / f"paid-{lied['payment_hash'][4:]}").touch()
         (work / "mint_lies").unlink()
-        look()
-        assert ecash.outstanding_sats() <= out - lied["amount_sats"]
+        for _ in range(4):
+            look()
+        assert int((work / "held").read_text()) < 520
+        out = ecash.outstanding_sats()
+        (work / f"paid-{lied['payment_hash'][4:]}").touch()
         while _look_at is not None:
             look()
+        assert ecash.outstanding_sats() == out - lied["amount_sats"], (ecash.outstanding_sats(), out, lied)
         # Paid, but the wallet does not know.
         (work / "no_answer").touch()
         assert run("defund_ecash", {"token": "cashuBgood"})[0]["status"] == "defunded"

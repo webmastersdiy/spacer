@@ -9,7 +9,7 @@ Get eCash back that got lost on its way, with the arbiter stopped:
 
 `bin/check` lists both. What was found ends up in the arbiter's own eCash
 wallet, and from there on your node, after the next start of the arbiter.
-Running this twice does no harm. Stdlib only.
+It can be stopped at any point and started again. Stdlib only.
 """
 import json
 import sys
@@ -41,15 +41,19 @@ def _held(wallet):
     return executor._parse_balance(ecash.tidy(wallet))
 
 
+def _claim(wallet, sats):
+    """Move all coins of a wallet into the arbiter's own one."""
+    ecash.receive(executor._parse_token(ecash.send(wallet, sats)))
+
+
 def recover(handle):
     """Move the coins of a funding into the arbiter's own wallet. Returns
     how many sats that were. In whatever step the funding was cut off,
     the coins are in its wallet, or the mint has them for that wallet."""
     started = _started(handle)
-    wallet = ecash.fund_wallet(handle)
+    wallet, mint_says = ecash.fund_wallet(handle), ""
     try:
-        ecash.mint(handle, started["amount_sats"], started["mint_quote"])
-        mint_says = ""
+        wallet = ecash.mint(handle, started["amount_sats"], started["mint_quote"])
     except ecash.EcashError as e:
         mint_says = str(e)
     sats = _held(wallet)
@@ -58,16 +62,22 @@ def recover(handle):
             f"nothing to get back. {mint_says[-150:]}\n"
             f"Was the mint paid? lncli trackpayment --json {started['payment_hash']}"
         )
-    ecash.receive(executor._parse_token(ecash.send(handle, sats)))
+    _claim(wallet, sats)
     return sats
 
 
 def recover_own():
-    """Give the arbiter's own wallet everything again that the mint has
-    ever issued to it and that is not spent."""
+    """Give the arbiter's own wallet the coins that the mint has issued
+    to it and that it does not know of. Returns how many sats that were,
+    after the mint's fee. Usually it has none of them left by the time
+    somebody runs this; what it has goes through the mint once more."""
     before = _held("own")
-    ecash.restore("own")
-    return _held("own") - before
+    copy = ecash.restore("own", timeout_s=3600)  # 100,000 numbers take a minute or two
+    sats = _held(copy)
+    if sats > before:
+        _claim(copy, sats)
+    ecash.drop_wallet(copy)
+    return max(0, _held("own") - before)
 
 
 def main(argv):
@@ -82,9 +92,9 @@ def main(argv):
         sats = recover_own() if argv[0] == "own" else recover(argv[0])
         audit.record("ecash_recovered", {"wallet": argv[0], "amount_sats": sats})
     except (OSError, ValueError, ecash.EcashError, executor.EcashParseError) as e:
-        print(f"recover-ecash: {e}", file=sys.stderr)
+        print("recover-ecash:", "\n".join(map(audit.visible, str(e).splitlines())), file=sys.stderr)
         return 1
-    print(f"{sats} sats are back. Now start the arbiter")
+    print(f"{sats} sats are back" if sats else "The wallet misses nothing", end=". Now start the arbiter\n")
     return 0
 
 

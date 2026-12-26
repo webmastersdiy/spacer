@@ -86,6 +86,8 @@ import sys
 import time
 from pathlib import Path
 
+from audit import visible
+
 # Same default resolution as audit.py: src/ -> ../state/audit.log.
 DEFAULT_AUDIT_PATH = Path(__file__).resolve().parent.parent / "state" / "audit.log"
 
@@ -179,17 +181,6 @@ _WARNING = f"""{_BOLD}{_YELLOW}
 """
 
 
-def _visible(text):
-    """Printable ASCII as it is, everything else as \\x1b, \\u202e and so
-    on. The petitioner chooses parts of what is shown here. An escape
-    sequence could rewrite the operator's screen, a wide or invisible
-    character could shift the columns, and a lone surrogate would end
-    the console."""
-    return "".join(
-        c if " " <= c <= "~" else c.encode("unicode_escape").decode("ascii") for c in text
-    )
-
-
 def _shorten(value, limit=_FRAG):
     s = str(value)
     return s if len(s) <= limit else s[: limit - 1] + "~"
@@ -223,7 +214,7 @@ def _hhmmss(ts):
 
 
 def _fit(text, width):
-    text = _visible(text)
+    text = visible(text)
     if len(text) > width:
         text = text[: width - 1] + "~"
     return text.ljust(width)

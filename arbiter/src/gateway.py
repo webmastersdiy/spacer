@@ -296,8 +296,13 @@ def _decide(request):
 
 def _acknowledge_again(request):
     """A request with this handle was accepted before. Nothing more is
-    done; what became of the first one is in the result registry."""
-    audit.record("request_repeated", {"op": request["op"], "handle": request["handle"]})
+    done; what became of the first one is in the result registry. With a
+    full disk, too: "refused" would invite the petitioner to ask for the
+    same payment under a new handle."""
+    try:
+        audit.record("request_repeated", {"op": request["op"], "handle": request["handle"]})
+    except OSError as e:
+        audit.complain(e)
     return _received(request)
 
 
@@ -1143,6 +1148,7 @@ def make_server(host=None, port=None, latency_target=None):
 
 if __name__ == "__main__":
     # Smoke test: a gateway on an ephemeral port, asked over HTTP.
+    import contextlib
     import http.client
     import socket
     import struct
@@ -1262,11 +1268,12 @@ if __name__ == "__main__":
 
     def cannot_write(event, *a, **k):
         seen.append(event)
-        if event == "request_received":
-            raise OSError(28, "No space left on device")
+        raise OSError(28, "No space left on device")
 
     audit.record = cannot_write
-    again(errors=1)
+    with contextlib.redirect_stderr(io.StringIO()) as complaints:
+        again(errors=1)
+    assert len(complaints.getvalue().splitlines()) == 3 * 3, complaints.getvalue()
     audit.record = audit_record
 
     # Nor does the disk tell them apart: each waits three times, for the

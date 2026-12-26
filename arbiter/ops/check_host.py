@@ -97,8 +97,15 @@ def check_units():
             yield LOOK, f"{name} does not start with this computer: see ops/README.md"
     for unit in sorted((ROOT / "ops").glob("spacer-arbiter*")):
         installed = UNITS / unit.name
-        if installed.exists() and installed.read_bytes() != unit.read_bytes():
-            yield FIX, f"{installed} is not from this version: sudo cp {unit} {UNITS}/ && sudo systemctl daemon-reload"
+        try:
+            current = not installed.exists() or installed.read_bytes() == unit.read_bytes()
+        except PermissionError:
+            current = False
+        if not current:
+            yield FIX, (
+                f"{installed} is not from this version, or only root can read it: "
+                f"sudo install -m 644 {unit} {UNITS}/ && sudo systemctl daemon-reload"
+            )
 
 
 def check_power():
@@ -259,10 +266,10 @@ def main():
     ):
         try:
             for level, text in check():
-                print(f"{level:5} {text}")
+                print(f"{level:5} {audit.visible(text)}")
                 worst = FIX if FIX in (level, worst) else worst
         except Exception as e:
-            print(f"{FIX:5} {check.__name__[6:]}: {e}")
+            print(f"{FIX:5} {check.__name__[6:]}: {audit.visible(str(e))}")
             worst = FIX
     return 1 if worst == FIX else 0
 

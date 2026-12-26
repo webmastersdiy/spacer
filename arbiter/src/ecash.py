@@ -32,6 +32,7 @@ Several wallets, each a directory of its own below CASHU_DIR:
   wallet every later funding would be paid for nothing. And after a lost
   answer to a melt it still counts the coins that it has spent, and
   could hand them out. (Seen with 0.21.0.)
+- <one of these>-copy: made by restore(), for a moment.
 
 A wallet is chosen by its directory, never by `--wallet NAME`: `receive`
 of 0.18.1 ignored the name (seen live at sp-uwa0v0).
@@ -75,9 +76,11 @@ boundary (doc 05 §4.1).
 
 Stdlib only.
 """
+import contextlib
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -112,12 +115,20 @@ class EcashError(Exception):
 
 
 class Refused(EcashError):
-    """The mint answered, and it said no. So nothing happened there."""
+    """The mint answered, and it said no, or our wallet did not even ask.
+    So nothing happened there."""
 
 
 # Error codes 1xxxx are about the coins (NUT-00: spent, made up, pending).
-# A mint that fails on its way through a request says something else.
-_REFUSED = re.compile(r"Mint Error: .*\(Code: 1\d{4}\)")
+# A mint that fails on its way through a request says something else. Then
+# there are the two answers of a mint, or of the server in front of it,
+# that gets too many requests; and what the wallet says, before it asks
+# for a swap, about coins from a key set that the mint does not have.
+_REFUSED = re.compile(
+    r"Mint Error: .*\(Code: 1\d{4}\)"
+    r"|Mint Error: Rate limit exceeded|429 Too Many Requests"
+    r"|no keyset with ID|short keyset id"
+)
 # These coins were issued before (10002 in older mints), or this quote.
 _ISSUED = re.compile(r"\(Code: (10002|11003|20002)\)")
 
@@ -157,13 +168,19 @@ def fund_wallet(handle):
     return f"fund-{handle}"
 
 
+def drop_wallet(wallet):
+    """Delete a wallet that has no coins. Each takes a megabyte, and a
+    petitioner whose fundings all fail could fill the disk with them."""
+    shutil.rmtree(wallet_dir(wallet), ignore_errors=True)
+
+
 def _timeout_s():
     """Resolve the per-call wall-time cap. Env override
     CASHU_TIMEOUT_S takes precedence."""
     return float(os.environ.get("CASHU_TIMEOUT_S", DEFAULT_TIMEOUT_S))
 
 
-def _run(*args, wallet="own", typed=None):
+def _run(*args, wallet="own", typed=None, timeout_s=None):
     """Invoke the cashu CLI with connection flags prepended; return
     stdout as a string. Raises EcashError on any failure. typed is what
     the program gets to read on stdin.
@@ -189,6 +206,7 @@ def _run(*args, wallet="own", typed=None):
     ] + [str(a) for a in args]
     env = dict(os.environ)
     env["CASHU_DIR"] = str(wallet_dir(wallet))
+    timeout_s = timeout_s or _timeout_s()
     try:
         result = subprocess.run(
             cmd,
@@ -196,7 +214,7 @@ def _run(*args, wallet="own", typed=None):
             input=typed or "",
             encoding="utf-8",
             errors="replace",
-            timeout=_timeout_s(),
+            timeout=timeout_s,
             check=False,
             # Ctrl-C in the arbiter's terminal goes to the arbiter only.
             # It then waits for this program (executor.py).
@@ -204,7 +222,7 @@ def _run(*args, wallet="own", typed=None):
             env=env,
         )
     except subprocess.TimeoutExpired:
-        raise EcashError(f"cashu timed out after {_timeout_s()}s")
+        raise EcashError(f"cashu timed out after {timeout_s}s")
     except FileNotFoundError:
         raise EcashError(f"cashu not found at {cmd[0]}")
     if result.returncode != 0:
@@ -230,42 +248,62 @@ def mint_quote(handle, amount_sat):
     """Request a mint quote for amount_sat WITHOUT blocking on
     payment: step one of the fund flow (doc 07 §3). The output
     carries the bolt11 invoice the arbiter pays via lnd.payinvoice()
-    and the quote id that mint() completes against. This, mint() and
-    send() work in the funding's own wallet."""
+    and the quote id that mint() completes against. Both work in the
+    funding's own wallet."""
     return _run("invoice", int(amount_sat), "--no-check", wallet=fund_wallet(handle))
 
 
 def mint(handle, amount_sat, quote_id):
     """Complete issuance against a paid mint quote: the last step of
-    the fund flow. Submits blinded outputs and receives proofs into
-    the wallet. If the mint has done that before, its answer got lost:
-    then the wallet gets the proofs back another way."""
+    the fund flow. Submits blinded outputs and receives proofs. If the
+    mint has done that before, its answer got lost: then the proofs come
+    another way. Returns the name of the wallet that has them."""
     wallet = fund_wallet(handle)
     try:
-        return _run("invoice", int(amount_sat), "--id", quote_id, wallet=wallet)
+        _run("invoice", int(amount_sat), "--id", quote_id, wallet=wallet)
+        return wallet
     except EcashError as e:
         if not _ISSUED.search(str(e)):
             raise
     return restore(wallet)
 
 
-def restore(wallet):
-    """Let a wallet fetch again everything that the mint has ever issued
-    to it and that is not spent. nutshell can do that only from the seed
-    words and in a new directory. That one then takes the place of the
-    old one, which stays beside it."""
+def restore(wallet, timeout_s=None):
+    """Fetch again everything that the mint has ever issued to a wallet
+    and that is not spent. nutshell can do that only from the seed words
+    and in a new wallet: returns the name of that copy. The wallet itself
+    stays as it is, so this can be cut off at any point and repeated.
+
+    All coins must leave the copy together. It does not know which
+    numbers (_numbers_used) are taken, so the mint would refuse whatever
+    it asks for."""
     words = re.search(r"Mnemonic:\s*- (.+)", _run("info", "--mnemonic", wallet=wallet))
     if not words:
         raise EcashError("could not read the seed words of the wallet")
-    new = f"{wallet}-new"
-    shutil.rmtree(wallet_dir(new), ignore_errors=True)  # of a try that failed
-    said = _run("restore", wallet=new, typed=words.group(1) + "\n")
-    wallet_dir(wallet).rename(wallet_dir(f"{wallet}-old-{int(time.time())}"))
-    wallet_dir(new).rename(wallet_dir(wallet))
-    return said
+    copy = f"{wallet}-copy"
+    drop_wallet(copy)  # of a try that was cut off
+    # By itself, nutshell gives up after 50 numbers without a coin. So
+    # that it goes through all of them, it may meet as many empty batches
+    # as there are, and one more.
+    _run("restore", "--batch", 100, "--to", _numbers_used(wallet) // 100 + 2,
+         wallet=copy, typed=words.group(1) + "\n", timeout_s=timeout_s)
+    return copy
 
 
-def send(handle, amount_sat):
+def _numbers_used(wallet):
+    """How many secret numbers a wallet has used up. Each coin that it
+    ever asked for took the next one, also when the mint refused: with a
+    few worthless tokens the petitioner can use up hundreds. No command
+    shows this, but the wallet's database does."""
+    database = wallet_dir(wallet).absolute() / "wallet" / "wallet.sqlite3"
+    try:
+        with contextlib.closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as conn:
+            return conn.execute("SELECT MAX(counter) FROM keysets").fetchone()[0] or 0
+    except sqlite3.Error as e:
+        raise EcashError(f"cannot read {database}: {e}")
+
+
+def send(wallet, amount_sat):
     """Serialize amount_sat of proofs from the wallet into a V4
     cashuB token string (printed on stdout): the fund flow's handoff
     artifact, deposited in the result registry for the petitioner.
@@ -274,7 +312,7 @@ def send(handle, amount_sat):
     wallet can verify it offline (doc 07 §2: DLEQ mandatory in both
     wallets). Without it a malicious mint's per-client signing could tag
     the handoff token undetectably."""
-    return _run("send", "-d", int(amount_sat), wallet=fund_wallet(handle))
+    return _run("send", "-d", int(amount_sat), wallet=wallet)
 
 
 def receive(token):
@@ -618,18 +656,34 @@ esac
         # Wallet round-trips: raw stdout comes back verbatim.
         out = mint_quote("h1", 1000)
         assert "lnbc10n1pfakeinvoice" in out, out
-        out = mint("h1", 1000, "q_fake01")
-        assert "Quote id" in out, out
-        assert send("h1", 500).strip() == "cashuBfakesmokevector"
+        assert mint("h1", 1000, "q_fake01") == "fund-h1"
+        assert send("fund-h1", 500).strip() == "cashuBfakesmokevector"
         assert "Received" in receive("cashuBfakesmokevector")
         assert "Invoice paid" in pay("lnbc10n1pfakeinvoice")
         assert "2500 sat" in tidy()
         assert "nutshell" in info() and mint_answers()
         assert not mint_answers("Version: nutshell/fake")
-        # A lost answer: the wallet is made anew from its seed words.
-        mint("h2", 1000, "q_issued")
-        assert (wallet_dir("fund-h2") / "words").read_text() == "legal winner yellow\n"
-        assert len(list(work.glob("wallet/fund-h2-old-*"))) == 1
+        # A lost answer: a copy, made from the wallet's seed words, looks
+        # for its coins under every number that the wallet has used.
+        def numbers(wallet, *used):
+            where = wallet_dir(wallet) / "wallet"
+            where.mkdir(parents=True, exist_ok=True)
+            with contextlib.closing(sqlite3.connect(where / "wallet.sqlite3")) as conn, conn:
+                conn.execute("CREATE TABLE keysets (id TEXT, counter INTEGER)")
+                conn.executemany("INSERT INTO keysets VALUES ('00', ?)", [(n,) for n in used])
+
+        numbers("fund-h2")
+        numbers("own", 12, 950, 0)
+        (wallet_dir("fund-h2-copy") / "left").mkdir(parents=True)  # by a try that was cut off
+        assert mint("h2", 1000, "q_issued") == "fund-h2-copy" and restore("own") == "own-copy"
+        for copy in ("fund-h2-copy", "own-copy"):
+            assert [f.name for f in wallet_dir(copy).iterdir()] == ["words"], copy
+            assert (wallet_dir(copy) / "words").read_text() == "legal winner yellow\n"
+        try:
+            restore("fund-h1")
+            raise AssertionError("must raise")
+        except EcashError as e:
+            assert "cannot read" in str(e), e
 
         # Only a clear no means that the mint has not taken the token.
         for token, kind in (("cashuBspent", Refused), ("cashuBbroken", EcashError)):
@@ -658,6 +712,8 @@ esac
         for command in ("receive cashuBfakesmokevector", "pay lnbc10n1pfakeinvoice",
                         "burn --force", "receive --all"):
             assert f"{root}/own {flags} {command}" in argv, argv
+        assert f"{root}/fund-h2-copy {flags} restore --batch 100 --to 2" in argv, argv
+        assert f"{root}/own-copy {flags} restore --batch 100 --to 11" in argv, argv
 
         # Missing mint URL must raise before any subprocess runs: the
         # mint is operator-pinned with no default.

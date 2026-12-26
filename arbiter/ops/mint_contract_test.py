@@ -74,11 +74,14 @@ token corruption. On failure the temp workdir is kept and its path
 printed, mirroring the exit-loop convention of leaving failure
 artifacts for a non-AI reviewer.
 """
+import base64
+import contextlib
 import json
 import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -541,17 +544,59 @@ def check_round_trip(checks, cashu_bin, mint_url, workdir):
     checks.check("a spent token is refused, and clearly so", not why, why)
 
 
+def check_forged_tokens(checks, token):
+    """Whatever a petitioner does to a token, it is refused, and clearly
+    so, or it is worth what it says. Never "nobody knows"."""
+    coins = [coin for _, coin in executor._coins(json.loads(ecash.decode(token)))]
+    other = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+
+    def change(name, **fields):
+        forged = [dict(coins[0], **fields)] + coins[1:]
+        forged = {"token": [{"mint": ecash._mint_url(), "proofs": forged}], "unit": "sat"}
+        forged = "cashuA" + base64.urlsafe_b64encode(json.dumps(forged).encode()).decode()
+        try:
+            says = ecash.receive(executor._check_token(ecash, forged)[1])
+        except (ecash.Refused, executor.NotSent):
+            return
+        except ecash.EcashError as e:
+            says = str(e)
+        unclear.append("%s: %s" % (name, says[-150:]))
+
+    unclear = []
+    for name, fields in (
+        ("a made-up secret", {"secret": "ab" * 32}),
+        ("another signature", {"C": other}),
+        ("a signature that is no point", {"C": "02" + "0" * 63 + "5"}),
+        ("a coin twice", coins[1]),
+        ("an amount that the mint has no key for", {"amount": 2 ** 64}),
+        ("more sats than there are", {"amount": 2 ** 63}),
+        ("an amount that is no power of two", {"amount": 3}),
+        ("a key set of nobody", {"id": "00" + "ab" * 7}),
+        ("a new key set of nobody", {"id": "01" + "ab" * 7}),
+        ("a new key set of nobody, in full", {"id": "01" + "ab" * 32}),
+        ("a spending condition", {"secret": json.dumps(["P2PK", {"nonce": "ab", "data": other, "tags": []}])}),
+    ):
+        change(name, **fields)
+    checks.check("forged tokens are refused, and clearly so", not unclear, "; ".join(unclear))
+
+
 def check_recovery(checks):
     """A wallet directory that is put back to an older state is just like
     one whose program was killed before the mint's answer arrived."""
 
-    def forget(wallet, step):
-        """Do this step, but let the wallet forget that it did."""
+    def forget(wallet, step, numbers=True):
+        """Do this step, but let the wallet forget that it did, and maybe
+        also that it used up numbers for it."""
         before = ecash.wallet_dir(wallet + "-before")
         shutil.copytree(ecash.wallet_dir(wallet), before)
         step()
+        used = ecash._numbers_used(wallet)
         shutil.rmtree(ecash.wallet_dir(wallet))
         before.rename(ecash.wallet_dir(wallet))
+        if not numbers:
+            database = ecash.wallet_dir(wallet) / "wallet" / "wallet.sqlite3"
+            with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+                conn.execute("UPDATE keysets SET counter = ? WHERE active", (used,))
 
     def wallet_sats():
         return executor._parse_balance(ecash._run("balance"))
@@ -574,8 +619,7 @@ def check_recovery(checks):
         fund(handle)()
 
     def token_made(handle):
-        fund(handle)()
-        ecash.send(handle, 1000)
+        ecash.send(fund(handle)(), 1000)
 
     for cut in (nothing_done, issued_unheard, issued, token_made):
         cut(cut.__name__)
@@ -587,16 +631,41 @@ def check_recovery(checks):
             found == 1000 and 990 <= gained <= 1000,
             "found %d, gained %d" % (found, gained),
         )
-    token = executor._parse_token((fund("x")(), ecash.send("x", 1000))[1])
+    tokens = [
+        executor._parse_token(ecash.send(fund(handle)(), 1000)) for handle in ("spent", "lost", "later")
+    ]
+    ecash.receive(tokens[0])
+    # Every refused token uses up numbers, and the wallet, left to itself,
+    # looks no further than 50 empty ones.
+    used = ecash._numbers_used("own")
+    for _ in range(50):
+        if ecash._numbers_used("own") < used + 120:
+            try:
+                ecash.receive(tokens[0])
+            except ecash.Refused:
+                pass
+    checks.check("a refused token uses up secret numbers", ecash._numbers_used("own") >= used + 120)
     before = wallet_sats()
-    forget("own", lambda: ecash.receive(token))
+    # The wallet writes them down before it asks the mint for a swap.
+    forget("own", lambda: ecash.receive(tokens[1]), numbers=False)
     lost = before + 1000 - wallet_sats()
     found = recover_ecash.recover_own()
     checks.check(
-        "recovery: a defund whose answer got lost",
-        lost == 1000 and 990 <= found == wallet_sats() - before,
+        "recovery: a defund whose answer got lost, after many refused tokens",
+        lost == 1000 and 980 <= found == wallet_sats() - before,
         "lost %d, found %d" % (lost, found),
     )
+    before = wallet_sats()
+    checks.check(
+        "recovery: with nothing missing it changes nothing",
+        recover_ecash.recover_own() == 0 and wallet_sats() == before,
+    )
+    try:
+        ecash.receive(tokens[2])
+        why = ""
+    except ecash.EcashError as e:
+        why = str(e)
+    checks.check("recovery: the wallet goes on working", not why and wallet_sats() >= before + 990, why)
 
 
 def run_live_contract(checks, cashu_bin, workdir):
@@ -624,14 +693,14 @@ def run_live_contract(checks, cashu_bin, workdir):
 
         # DLEQ: a DLEQ-bearing handoff token and its corrupted twin.
         _, quote_id = executor._parse_mint_quote(ecash.mint_quote("dleq", 1500))
-        ecash.mint("dleq", 1500, quote_id)
-        token = executor._parse_token(ecash.send("dleq", 1500))
-        claimed = executor._decode_and_pin(ecash, token)
+        token = executor._parse_token(ecash.send(ecash.mint("dleq", 1500, quote_id), 1500))
+        claimed, _ = executor._check_token(ecash, token)
         checks.check(
-            "decode: mint pin + value parse (executor._decode_and_pin)",
+            "decode: mint pin + value parse (executor._check_token)",
             claimed == 1500,
             "claimed %r, sent 1500" % claimed,
         )
+        check_forged_tokens(checks, token)
         corrupted, proof_count = _corrupt_dleq(token)
         checks.check(
             "DLEQ: send -d embeds DLEQ on every proof (%d)"

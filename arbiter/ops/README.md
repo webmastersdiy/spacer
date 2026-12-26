@@ -79,7 +79,7 @@ rpcwallet=<wallet>
 ### Start it with the computer (systemd)
 
 ```sh
-sudo cp ~/arbiter/ops/spacer-arbiter* /etc/systemd/system/
+sudo install -m 644 ~/arbiter/ops/spacer-arbiter* /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable systemd-time-wait-sync
 sudo systemctl enable --now spacer-arbiter-snapshot.timer spacer-arbiter
@@ -115,7 +115,7 @@ audit log has the details.
 | `manage_bitcoin` | With bitcoind: `bitcoin-cli gettransaction <txid>`, the txid is in `action_started`. With LND: `lncli listchaintxns`, the handle is the payment's label | If it is not there, not after the next block either, nothing was paid. Register the destination again |
 | `manage_lightning` | `lncli trackpayment --json <payment_hash>` | `IN_FLIGHT` can take days: wait. `FAILED`, or no such payment: register the invoice again |
 | `fund_ecash` | Stop the arbiter, `bin/recover-ecash <handle>` | It fetches the coins, or says how to look up whether the mint was paid. If it was not, raise the allowance by that amount: the ledger goes on counting it |
-| `defund_ecash` | Stop the arbiter, `bin/recover-ecash own` | It fetches what the mint has issued. 0 sats: the token still belongs to the petitioner |
+| `defund_ecash` | Stop the arbiter, `bin/recover-ecash own` | It fetches what the mint has issued. If the wallet misses nothing, the token still belongs to the petitioner |
 
 **After a power cut, bitcoind keeps a payment to itself** that had not
 reached another node yet, `unknown` or `sent`. It tries again only after 12
@@ -176,9 +176,10 @@ needs the same program for a wallet of its own (`PETCLI_CASHU_BIN`,
 `MINT_URL`).
 
 What the petitioner returns goes to your node a little later, except for up
-to 3 %: the mint could need that much for its Lightning fee. It stays in
-the arbiter's own wallet and goes along the next time. To fetch the last of
-it, stop the arbiter and pay an invoice of your own:
+to 3 %: the mint could need that much for its Lightning fee. That stays in
+the arbiter's own wallet and goes along the next time, and so does anything
+below 500 sats. To fetch the last of it, stop the arbiter and pay an
+invoice of your own:
 
 ```sh
 CASHU_DIR=~/arbiter/ecash/own ~/cashu/bin/cashu --host=<mint> pay <invoice>

@@ -173,14 +173,23 @@ def check_clock():
         )
 
 
+def visible(text):
+    """Printable ASCII as it is, everything else as \\x1b, \\u202e and so
+    on. The petitioner and the mint choose parts of what the operator is
+    shown. An escape sequence could rewrite the screen, a wide or
+    invisible character could shift the columns, and a lone surrogate
+    would end the program that prints it."""
+    return "".join(
+        c if " " <= c <= "~" else c.encode("unicode_escape").decode("ascii") for c in text
+    )
+
+
 def complain(message):
     """The last resort when the log itself cannot be written: stderr,
     which systemd keeps. It may be gone, too (a closed terminal), and
-    that must not stop anybody. A message can quote the petitioner, so
-    nothing in it may reach the terminal as a command."""
+    that must not stop anybody."""
     try:
-        text = ascii(_printable(str(message)))[1:-1]
-        print(f"audit log: {text}", file=sys.stderr, flush=True)
+        print(f"audit log: {visible(_printable(str(message)))}", file=sys.stderr, flush=True)
     except (OSError, ValueError):
         pass
 
