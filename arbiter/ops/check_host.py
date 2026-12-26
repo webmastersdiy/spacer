@@ -15,6 +15,7 @@ Exit status 1 if there is anything to repair. Stdlib only.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -185,6 +186,14 @@ def check_mint():
         yield OK, f"the mint {ecash._mint_url()} answers"
     else:
         yield FIX, f"the mint does not answer: {said.strip().splitlines()[-1]}"
+    # ppk: sats per thousand coins. The wallet plans a payment with too few
+    # sats for them. At 300 a second try helps, at 600 none does.
+    ppk = max(map(int, re.findall(r"unit: sat +active: True +fee \(ppk\): (\d+)", said)), default=0)
+    if ppk > 300:
+        yield FIX, (
+            f"the mint takes {ppk} sats for 1000 coins. Above 300 the wallet cannot pay out "
+            "what the AI returns: use another mint"
+        )
     sats = ecash.allowance_sats()
     yield (OK if sats else LOOK), f"the AI may hold up to {sats:,} sats of eCash"
 

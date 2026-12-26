@@ -322,8 +322,9 @@ def decode(token):
 
 def info():
     """Return what the wallet and the mint say about themselves. An
-    unreachable mint is not an error here; its lines are just missing."""
-    return _run("info", "--mint")
+    unreachable mint is not an error here; its lines are just missing.
+    Without --reload the wallet would repeat what the mint said once."""
+    return _run("info", "--mint", "--reload")
 
 
 def mint_answers(said=None):

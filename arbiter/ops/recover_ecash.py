@@ -78,6 +78,7 @@ def main(argv):
         state.configure()
         state.claim()
         audit.configure()
+        audit.check_clock()  # or the next start would take a wrong clock for a right one
         sats = recover_own() if argv[0] == "own" else recover(argv[0])
         audit.record("ecash_recovered", {"wallet": argv[0], "amount_sats": sats})
     except (OSError, ValueError, ecash.EcashError, executor.EcashParseError) as e:

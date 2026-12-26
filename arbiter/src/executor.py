@@ -1177,6 +1177,22 @@ esac
         fails("fund_ecash", {"amount_sats": 1000}, reason="No space left")
         audit.record = record
         assert registry.lookup(token)[0] == "ok" and ecash.outstanding_sats() == out
+        # The mark "used" does not get to the disk: the file, or its name.
+        fsync = os.fsync
+        for good in (0, 1):
+            left = [good]
+
+            def full(fd):
+                if "_persist" in (sys._getframe(1).f_code.co_name, sys._getframe(2).f_code.co_name):
+                    left[0] -= 1
+                    if left[0] == -1:
+                        raise OSError("No space left on device")
+                fsync(fd)
+
+            os.fsync = full
+            fails("manage_bitcoin", {"amount_sats": 500}, "tb1q", token, reason="No space left")
+            os.fsync = fsync
+            assert left[0] < 0 and registry.lookup(token)[0] == "ok", (good, left)
 
         # --- the node or the mint says no: all is as before ----------
         (work / "no_route").touch()

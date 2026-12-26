@@ -186,7 +186,9 @@ elif me == "cashu":
         time.sleep(conf.get("mint_delay_s", 0)); change(int(words[1].split("_")[-1]))
     elif words[0] == "info":
         print("Version: " + conf.get("cashu_version", "0.1") + "\nMints:")
-        print("no connection" if conf.get("mint_down") else "        - Supported NUTS: NUT-4")
+        print("            - ID: 00  unit: sat  active: True   fee (ppk): %d" % conf.get("mint_ppk", 100))
+        # The real one repeats what the mint said once, unless it is asked to reload.
+        print("no connection" if conf.get("mint_down") and "--reload" in args else "        - Supported NUTS: NUT-4")
     elif words[0] == "pay":
         sats = invoice_msat(words[-1]) // 1000
         if sats == 4850:  # at times a real one does that, too
@@ -1065,6 +1067,8 @@ def _stopped_during_a_payment(rig, stop, mode="onchain"):
     stop(r.proc.pid)
     assert r.proc.wait(timeout=30) == 0, (r.dir / "arbiter.out").read_text()
     assert r.events("gateway_stop"), "no gateway_stop in the audit log"
+    tries = r.calls("bitcoin-cli", "sendrawtransaction") + r.calls("lncli", "sendcoins")
+    assert len(tries) == 1, "the first try was cut off"
     r.node()
     r.start()
     assert r.outcome(handle)["status"] == "sent"
@@ -1125,6 +1129,8 @@ def settings_that_make_no_sense(rig):
     for name, value in (
         ("SPACER_NETWORK", "mainet"), ("SPACER_MODE", "eCash"), ("SPACER_TIMING_MODE", ""),
         ("SPACER_MAX_FEE_SATS", "3,000"), ("ARBITER_HOST", "0.0.0.0"), ("ARBITER_LATENCY_S", "0"),
+        ("SPACER_MAX_LN_FEE_PCT", "3000"), ("SPACER_MELT_RESERVE_PCT", "nan"), ("ARBITER_PORT", "70000"),
+        ("CASHU_TIMEOUT_S", "inf"),
     ):
         before = r.env.get(name)
         r.env[name] = value
@@ -1162,6 +1168,7 @@ def clock_that_is_behind(rig):
         raise SystemError("it was registered")
     except AssertionError as e:
         assert "the clock says" in str(e), e
+    assert "the clock says" in r.recover("own").stderr
     _does_not_start(r, "the clock says")
     log.rename(log.with_name("audit-wrong-clock.log"))
     r.start()
@@ -1180,7 +1187,9 @@ def port_taken_by_something_else(rig):
         other.bind(("127.0.0.1", r.port))
         other.listen()
         time.sleep(6)  # by now the action is due
+        before = r.events()
         _does_not_start(r, "in use")
+        assert r.events() == before, r.events()[len(before):]
     assert not r.payments(), "paid although it did not start"
     r.start()
     assert r.outcome(handle)["status"] == "sent"
@@ -1275,6 +1284,8 @@ def host_check(rig):
     # The node's key is looked at when the node itself is fine.
     r.node()
     assert "admin key" in check("lightning").stdout and "admin key" not in good.stdout
+    r.node(mint_ppk=600)
+    assert "takes 600 sats for 1000 coins" in check("ecash").stdout and "1000 coins" not in good.stdout
     assert bad.returncode == 1 and bad.stdout.count("\nFIX") == 7, bad.stdout + bad.stderr
     for problem in ("not signet", "max_amount_sats", "chmod 700", "not version", "mint does not answer",
                     "clock is not set", "spacer-arbiter.service is not from this version"):
@@ -1308,8 +1319,13 @@ def settings_file(rig):
     assert r.shell(root / "bin/registry", "add", ours).returncode == 0
     refused = r.shell(root / "bin/registry", "add", theirs)
     assert refused.returncode == 1 and "refused" in refused.stderr, refused
+    # What the check makes a program write (cashu: the seed of a new wallet)
+    # nobody else can read.
+    with open(root / "config/arbiter.env", "a") as f:
+        f.write(f": > {r.dir}/written\n")
     said = r.shell(root / "bin/check").stdout
     assert "ok    mainnet, mode onchain" in said, said
+    assert (r.dir / "written").stat().st_mode & 0o077 == 0
     unit = (root / "ops/spacer-arbiter.service").read_text()
     assert f"ExecStart={root}/bin/arbiter" in unit and "User=arbiter" not in unit, unit
 
@@ -1364,11 +1380,21 @@ def operator_scripts(rig):
         assert "config/ecash.yaml" in said, said
     assert "+ecash_allowance_sats: 7" in audit("arb-show", minute)
     assert "src/" in audit("arb-deploys-only")
+    assert "Since " + time.strftime("%Y-%m-%d ", time.localtime(time.time() - 172800)) in audit("arb-since", "2 days ago")
     # Deploying the same again changes nothing, the operator's files least.
     before = r.git(root, "rev-parse", "HEAD")
     _deployed(r)
     assert (root / "config/ecash.yaml").read_text() == "ecash_allowance_sats: 7\n"
     assert r.git(root, "rev-parse", "HEAD") == before, r.git(root, "show", "--stat", "HEAD")
+    # An update shows its code, too, and not only the examples in config/,
+    # which it commits last.
+    for file in ("src/lnd.py", "config/ecash.yaml.example"):
+        (root / file).write_text("# of last month\n")
+    _deployed(r)
+    [when] = {line[:16] for line in r.git(root, "log", "-2", "--format=%ci").splitlines()} or [minute]
+    said = audit("arb-show", when)
+    assert "-# of last month" in said and "src/lnd.py" in said and "config/ecash.yaml.example" in said, said[:500]
+    before = r.git(root, "rev-parse", "HEAD")
     # Neither credentials nor the state are for the history.
     for name in ("state/x", "ecash/own/wallet", "lnd/admin.macaroon", "config/admin.macaroon", "config/tls.cert"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1445,6 +1471,12 @@ def deploy_does_no_damage(rig):
         refused = r.shell(REPO / "arbiter/ops/deploy.sh", root)
     assert refused.returncode == 1 and "stop the arbiter first" in refused.stderr, refused
     assert (root / "src/VERSION").read_text() == "last month's\n"
+    # After a power cut in the middle of it, it can be run again.
+    for part in ("ops", "src"):
+        (root / part).rename(root / f"{part}.new")
+        _deployed(r)
+        assert (root / part).is_dir() and not (root / f"{part}.new").exists()
+    (root / "src/VERSION").write_text("last month's\n")
 
     # A damaged history does not stand in the way of an update, and
     # arb-status says what to do about it.

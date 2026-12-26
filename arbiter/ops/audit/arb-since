@@ -41,7 +41,11 @@ case "$when" in
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) when="$when 00:00" ;;
 esac
 
-printf "Since %s:\n" "$when"
+# git understands every text somehow, one with a typo as "now", and fills
+# in what is missing: "last sunday" begins at this time of day. So say
+# what it has understood.
+epoch="$(git rev-parse --since="$when" | sed 's/.*=//')"
+printf "Since %s:\n" "$(date -d "@$epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$epoch" '+%Y-%m-%d %H:%M')"
 
 tmp="$(mktemp -t arb-since.XXXXXX)"
 trap 'rm -f "$tmp"' EXIT

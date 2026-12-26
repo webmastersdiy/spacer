@@ -132,9 +132,11 @@ def _checked(rule):
         raise ValueError(f"the destination of {op} is 'mint', not {destination}")
     if rule.get("max_amount_sats") == "any":
         del rule["max_amount_sats"]
+    elif op == "defund_ecash" and "max_amount_sats" in rule:
+        raise ValueError("a defund does not say its amount, so no limit fits; leave max_amount_sats out")
     elif "max_amount_sats" in rule:
         rule["max_amount_sats"] = int(rule["max_amount_sats"])
-    elif rule.get("op") != "defund_ecash":
+    elif op != "defund_ecash":
         raise ValueError("max_amount_sats is missing; write 'any' for no limit")
     return rule
 
@@ -404,6 +406,7 @@ if __name__ == "__main__":
         "  - op: manage_bitcoin\n    max_amount_sats: 50\n",
         "  - op: manage_bitcoins\n    destination: any\n    max_amount_sats: 50\n",
         "  - op: fund_ecash\n    destination: ABCDE4\n    max_amount_sats: 50\n",
+        "  - op: defund_ecash\n    destination: mint\n    max_amount_sats: 50\n",
     ):
         tmp.write_text("approvals:\n" + typo + good)
         assert matches("manage_bitcoin", "123452", 1) is False, typo
@@ -418,7 +421,7 @@ if __name__ == "__main__":
     tmp.write_bytes(b"approvals:\n" + good.encode() + b"    rationale: caf\xe9\n")
     assert matches("manage_bitcoin", "123452", 1) is False
     # The audit log says which rule it was.
-    assert tmp_audit.read_text().count('"reason":"rule 1: ') == 8
+    assert tmp_audit.read_text().count('"reason":"rule 1: ') == 9
 
     print(f"OK: standing-approvals matcher round-trips at {tmp}")
     sys.exit(0)

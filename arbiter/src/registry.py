@@ -1376,7 +1376,14 @@ if __name__ == "__main__":
     assert order[:3] == ["file", "rename", "directory"], order
     del order[:]
     assert consume(tok, addr, "h") and order[:3] == ["file", "rename", "directory"], order
+
+    # What the operator saves right after our own write counts.
+    before = tmp_yaml.read_text()
+    os.replace = lambda *a: (os_replace(*a), tmp_yaml.write_text(_emit([])))
+    _, tok = add(addr)
+    assert lookup(tok)[0] == "unknown", "the operator has deleted it"
     os.fsync, os.replace = os_fsync, os_replace
+    tmp_yaml.write_text(before)
 
     # Another process adds entries while this one consumes: nobody's
     # change gets lost.

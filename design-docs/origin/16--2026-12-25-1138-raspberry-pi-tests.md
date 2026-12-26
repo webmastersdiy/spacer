@@ -52,7 +52,7 @@ Each step starts when the one before it holds. Up to T1 there is no money on the
 
 | | What | Holds when |
 |---|---|---|
-| T0 | Self-tests, contract test, exit loop and fault loop on the Pi itself | Same numbers as on the Mac; `bin/check` has nothing to fix |
+| T0 | Self-tests, contract test, exit loop and fault loop on the Pi itself, with `TMPDIR` on the SSD (Debian keeps `/tmp` in memory) | Same numbers as on the Mac; `bin/check` has nothing to fix, except the node while it still syncs |
 | T1 | The machine without money: reboots, the plug, no network at boot, Wi-Fi gone for a while | The arbiter comes back by itself, but only with the right time; petcli gets JSON all along; no half-written file stops anything |
 | T2 | One on-chain payment of the smallest amount, to another wallet of the owner's | It arrives once, and the four books agree |
 | T3 | An ordinary day on chain: every allowed amount, and everything that must not pay (no approval, used or unknown destination, fees above the limit, empty wallet) | What may pay does so once. In petcli every refusal looks like every other |
@@ -80,7 +80,7 @@ T4 comes before the first channel on purpose: what a power cut does to the arbit
 
 ## 7. What these tests do not show
 
-- **Privacy on the chain.** With delays of seconds, one or two payments are enough to find the operator's transactions. The long delays do not exist yet (doc 09).
+- **What the delays hide.** With delays of seconds, one or two payments are enough to find the operator's transactions, and some hundred requests to tell on average what a gate refused from what the node could not pay: the node takes a moment. The long delays do not exist yet (doc 09).
 - **Safety with a node that somebody else runs,** or with other accounts on the Pi.
 - **Anything about larger amounts.**
 

@@ -19,8 +19,8 @@ regardless.
 Two columns (doc 13 §2, §3):
 - Column 1 (calm / green): PETITIONER-KNOWN. Projected from the
   disclosure record - the gateway's "disclosure" events carry the
-  verbatim body of every reply actually sent (gateway._respond_ok /
-  _respond_refused; the minimal producer for doc 13 §3, sp-gm4).
+  verbatim body of every reply actually sent (gateway._reply; doc 13
+  §3).
   Requests (request_received) render dimmed in the same column.
 - Column 2 (alert / red): PETITIONER-NEVER-KNOWN. Every other audit
   event: gateway decisions, registry activity, executor results with

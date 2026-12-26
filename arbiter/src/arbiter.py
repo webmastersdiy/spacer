@@ -51,6 +51,21 @@ import timing  # noqa: F401  (registers pending_actions, pending_results)
 
 _MODES = ("onchain", "lightning", "full", "ecash")
 
+# The settings that are numbers, each with the smallest and the largest
+# value that makes sense. A slip of the finger must not pay 30 times the
+# amount in fees.
+_NUMBERS = {
+    "SPACER_MAX_FEE_SATS": (0, 1_000_000),
+    "SPACER_MAX_LN_FEE_PCT": (0, 10),
+    "SPACER_MELT_RESERVE_PCT": (0, 50),
+    "SPACER_DRAIN_TICK_S": (0.01, 60),
+    "BITCOIN_CLI_TIMEOUT_S": (1, 3600),
+    "LNCLI_TIMEOUT_S": (1, 3600),
+    "CASHU_TIMEOUT_S": (1, 3600),
+    "ARBITER_LATENCY_S": (0, 60),
+    "ARBITER_PORT": (1, 65535),
+}
+
 # The network of the first start.
 state.register_schema("CREATE TABLE IF NOT EXISTS network (name TEXT NOT NULL);")
 
@@ -68,14 +83,15 @@ def check_settings():
     mode = os.environ.get("SPACER_MODE", "onchain")
     if mode not in _MODES:
         raise ValueError(f"SPACER_MODE={mode}: use one of {', '.join(_MODES)}")
-    try:
-        fees = executor.fee_settings()
-    except ValueError as e:
-        raise ValueError(
-            "one of SPACER_MAX_FEE_SATS, SPACER_MAX_LN_FEE_PCT and "
-            f"SPACER_MELT_RESERVE_PCT is not a number: {e}"
-        ) from None
-    return {"network": network.current().name, "mode": mode, **fees}
+    for name, (least, most) in _NUMBERS.items():
+        text = os.environ.get(name, str(least))
+        try:
+            fits = least <= float(text) <= most
+        except ValueError:
+            fits = False
+        if not fits:
+            raise ValueError(f"{name}={text}: use a number from {least} to {most}")
+    return {"network": network.current().name, "mode": mode, **executor.fee_settings()}
 
 
 def _check_network(name):

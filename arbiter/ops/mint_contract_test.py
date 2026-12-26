@@ -663,6 +663,9 @@ def run_live_contract(checks, cashu_bin, workdir):
             intact_ok, intact_note,
         )
         check_recovery(checks)
+        # By now the wallet has stored what the mint says about itself.
+        mint.stop()
+        checks.check("a mint that dies later is noticed", not ecash.mint_answers())
     finally:
         mint.stop()
 

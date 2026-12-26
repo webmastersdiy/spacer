@@ -1,8 +1,10 @@
 # The common start of the commands in ../bin. They read this file with "."
 # after setting $here to their directory.
 
-# What these commands write, only its owner can read. Written by another
-# account (sudo), it would lock the arbiter out of its own files.
+# What these commands and the programs that they start write, only its
+# owner can read: addresses, the seed of the eCash wallet. Written by
+# another account (sudo), it would lock the arbiter out of its own files.
+umask 077
 if [ ! -O "$here/.." ]; then
     echo "run this as the owner of $(dirname "$here"), not as $(id -un)" >&2
     exit 1

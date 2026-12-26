@@ -179,8 +179,9 @@ CASHU_DIR=~/arbiter/ecash/own ~/cashu/bin/cashu --host=<mint> pay <invoice>
 
 `ecash/fund-<handle>` is the wallet of one funding. As long as it exists,
 `bin/recover-ecash <handle>` can also take back a token that the petitioner
-has lost, unless somebody has claimed it. Delete it when the petitioner has
-spent or returned that eCash.
+has lost, unless somebody has claimed it. The seed is in there and nowhere
+else: delete it only when the petitioner has spent or returned that eCash,
+and never `ecash/own`.
 
 ### Moving to another version
 
@@ -189,12 +190,15 @@ to reject counterfeit eCash. Both can change without a word, so such a
 change must fail the build (design doc 10 §3). `mint_contract_test.py`
 sends eCash there and back with the version in `../config/cashu-pin.yaml`,
 against a mint on this computer. It runs with every exit loop, and is
-skipped where `cashu` is not installed. For the mint, the wallet's
-environment needs a few packages more:
+skipped where `cashu` is not installed. The mint needs more packages than
+the wallet, and their versions are not fixed. So the test has an
+environment of its own, and runs on the arbiter's computer only as long as
+there is no money on it:
 
 ```sh
-~/cashu/bin/pip install slowapi redis grpcio-tools googleapis-common-protos zstandard
-CASHU_BIN=~/cashu/bin/cashu python3 arbiter/ops/mint_contract_test.py
+python3 -m venv ~/cashu-test
+~/cashu-test/bin/pip install --no-deps --require-hashes --only-binary :all: \
+    -r arbiter/ops/cashu-requirements.txt
+~/cashu-test/bin/pip install slowapi redis grpcio-tools googleapis-common-protos zstandard
+CASHU_BIN=~/cashu-test/bin/cashu python3 arbiter/ops/mint_contract_test.py
 ```
-
-Do that on a computer for testing, not on the arbiter's.

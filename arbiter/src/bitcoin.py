@@ -330,6 +330,7 @@ case "$1" in
     printf '{{"chain":"signet","blocks":42,"initialblockdownload":false}}'
     ;;
   getbalance)
+    [ ! -e {work}/no-wallet ] || {{ echo "No wallet is loaded." >&2; exit 18; }}
     printf '0.00100000'
     ;;
   estimatesmartfee)
@@ -432,8 +433,16 @@ esac
             assert outcome is expected and len(sent) == calls, (answers, outcome, sent)
             assert all(line.endswith(" sendrawtransaction 02ff") for line in sent), sent
 
-        # Ready only on the configured network, and with an estimate.
+        # Ready only on the configured network, with a wallet and with an
+        # estimate.
         assert not_ready() is None
+        (work / "no-wallet").touch()
+        try:
+            not_ready()
+            raise AssertionError("must raise")
+        except BitcoinError as e:
+            assert "No wallet" in str(e), e
+        (work / "no-wallet").unlink()
         os.environ["SPACER_NETWORK"] = "mainnet"
         assert "signet" in not_ready()
         del os.environ["SPACER_NETWORK"]
